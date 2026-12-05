@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QFileDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
     QProgressBar, QPlainTextEdit, QSplitter, QFrame, QMessageBox, QSizePolicy,
     QScrollArea, QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox,
-    QGraphicsView, QGraphicsScene, QCheckBox,
+    QGraphicsView, QGraphicsScene, QCheckBox, QButtonGroup,
 )
 
 import stitcher
@@ -64,6 +64,8 @@ QToolButton {{
     padding: 3px 8px; color: #d6dae4; font-size: 13px;
 }}
 QToolButton:hover {{ background: #2d323f; }}
+QToolButton:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; color: white; }}
+QToolButton:disabled {{ color: #5a606e; }}
 QProgressBar {{
     background: #0f1116; border: 1px solid #2b303c; border-radius: 8px;
     text-align: center; height: 18px;
@@ -236,6 +238,8 @@ class ImageViewer(QWidget):
         self._orig = None
         self._angle = 0
         self._placeholder = placeholder
+        self.current_path = None              # file shown (None: placeholder)
+        self._bar_extra = 0
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -246,6 +250,7 @@ class ImageViewer(QWidget):
         cap = QLabel(title.upper())
         cap.setObjectName("CardTitle")
         bar.addWidget(cap)
+        self._bar = bar
         bar.addStretch(1)
         for sym, tip, slot in [
             ("-", "Zoom out", lambda: self.view.zoom(0.8)),
@@ -269,6 +274,12 @@ class ImageViewer(QWidget):
     def view_fit(self):
         self.view.fit()
 
+    def add_bar_widget(self, widget):
+        """Insert a widget into the caption bar, right after the caption (in
+        call order)."""
+        self._bar_extra += 1
+        self._bar.insertWidget(self._bar_extra, widget)
+
     DISPLAY_MAX = 6000          # cap display resolution (big mosaics are gigapixel)
 
     def set_image(self, path):
@@ -284,6 +295,7 @@ class ImageViewer(QWidget):
                 reader.setScaledSize(QSize(max(1, int(sz.width() * f)),
                                            max(1, int(sz.height() * f))))
         img = reader.read()
+        self.current_path = Path(path)
         pix = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
         self._orig = None if pix.isNull() else pix
         self._angle = 0
@@ -326,11 +338,12 @@ class Worker(QThread):
     finished_ok = pyqtSignal(str, str)
     failed = pyqtSignal(str)
 
-    def __init__(self, bil, orth, out, name, params, evaluate=False):
+    def __init__(self, bil, orth, out, name, params, evaluate=False, photometric=False):
         super().__init__()
         self._args = (bil, orth, out, name)
         self._params = params
         self._evaluate = evaluate
+        self._photometric = photometric
 
     def run(self):
         bil, orth, out, name = self._args
@@ -339,7 +352,8 @@ class Worker(QThread):
         try:
             stitcher.stitch(bil, orth, out, name,
                             progress_cb=lambda i, t, m: self.progress.emit(i, t, m),
-                            params=self._params, evaluate=self._evaluate)
+                            params=self._params, evaluate=self._evaluate,
+                            photometric=self._photometric)
             self.finished_ok.emit(out, name.strip() or "pano")
         except Exception as exc:
             self.log.emit("\n" + traceback.format_exc())
@@ -391,6 +405,7 @@ class MainWindow(QWidget):
         top.setSizes([560, 560])
         bottom = QSplitter(Qt.Orientation.Horizontal)
         self.rgb_viewer = ImageViewer("pseudo-RGB", "pseudo-RGB will appear here")
+        self._view_toggle()
         self.seam_viewer = ImageViewer("seam map", "seam map will appear here")
         bottom.addWidget(self.rgb_viewer)
         bottom.addWidget(self.seam_viewer)
@@ -464,6 +479,15 @@ class MainWindow(QWidget):
         eval_row.addStretch(1)
         lay.addLayout(eval_row)
 
+        self.photo_chk = QCheckBox("Photometric correction (also writes a corrected mosaic)")
+        self.photo_chk.setChecked(False)
+        self.photo_chk.setEnabled(False)          # until a hyperspectral folder is chosen
+        self.photo_chk.setToolTip(
+            "Hyperspectral only. Fits tile gains and a shared camera-frame pattern from the "
+            "overlaps and writes <name>_pano_photocorr.bil; the lossless mosaic is always "
+            "written too.")
+        lay.addWidget(self.photo_chk)
+
         btn_row = QHBoxLayout()
         adv = QPushButton("Advanced…"); adv.clicked.connect(self._open_advanced)
         self.open_btn = QPushButton("Open output folder")
@@ -525,6 +549,10 @@ class MainWindow(QWidget):
             self.detect_lbl.setText(modality.describe(p))
         else:
             self.detect_lbl.setText("")
+        hsi = bool(p) and os.path.isdir(p) and modality.is_hyperspectral(p)
+        self.photo_chk.setEnabled(hsi)
+        if not hsi:
+            self.photo_chk.setChecked(False)
         self._validate()
 
     def _validate(self, *_):
@@ -552,7 +580,10 @@ class MainWindow(QWidget):
                              self.out_edit.text().strip(),
                              self.name_edit.text().strip(),
                              dict(self._params),
-                             evaluate=self.eval_chk.isChecked())
+                             evaluate=self.eval_chk.isChecked(),
+                             photometric=(self.photo_chk.isEnabled()
+                                          and self.photo_chk.isChecked()))
+        self.view_corrected_btn.setEnabled(False)
         self.worker.progress.connect(self._on_progress)
         self.worker.log.connect(self._on_log)
         self.worker.finished_ok.connect(self._on_done)
@@ -576,12 +607,53 @@ class MainWindow(QWidget):
     def _on_done(self, out_dir, name):
         self.bar.setValue(self.bar.maximum())
         self.bar.setFormat("done")
-        self.rgb_viewer.set_image(Path(out_dir) / f"{name}_pano_rgb.png")
+        self._refresh_views(out_dir, name)
         self.seam_viewer.set_image(Path(out_dir) / "seam_map.png")
         self._out_dir = out_dir
         self.open_btn.setEnabled(True)
         self.landmarks_btn.setEnabled(True)
         self._finish_worker()
+
+    # -- lossless / corrected preview toggle ----------------------------------
+    def _view_toggle(self):
+        self._view_run = None                    # (out_dir, name) of the shown run
+        self._corrected_preview = None
+        self.view_lossless_btn = QToolButton()
+        self.view_lossless_btn.setText("Lossless")
+        self.view_corrected_btn = QToolButton()
+        self.view_corrected_btn.setText("Corrected")
+        self.view_corrected_btn.setToolTip("Photometrically corrected preview (not lossless)")
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        for b, which in ((self.view_lossless_btn, "lossless"),
+                         (self.view_corrected_btn, "corrected")):
+            b.setCheckable(True)
+            group.addButton(b)
+            b.clicked.connect(lambda _=False, w=which: self.show_view(w))
+            self.rgb_viewer.add_bar_widget(b)
+        self._view_group = group
+        self.view_lossless_btn.setChecked(True)
+        self.view_corrected_btn.setEnabled(False)
+
+    def _refresh_views(self, out_dir, name):
+        """After a run: offer "Corrected" only for a valid correction; show lossless."""
+        import photometric
+        self._view_run = (str(out_dir), name)
+        self._corrected_preview = photometric.valid_corrected_preview(out_dir, name)
+        self.view_corrected_btn.setEnabled(self._corrected_preview is not None)
+        self.show_view("lossless")
+
+    def show_view(self, which):
+        """Show the lossless or corrected pseudo-RGB preview (seam map unchanged)."""
+        if self._view_run is None:
+            return
+        out_dir, name = self._view_run
+        if which == "corrected" and self._corrected_preview is not None:
+            self.rgb_viewer.set_image(self._corrected_preview)
+            self.view_corrected_btn.setChecked(True)
+        else:
+            self.rgb_viewer.set_image(Path(out_dir) / f"{name}_pano_rgb.png")
+            self.view_lossless_btn.setChecked(True)
 
     def _open_landmarks(self):
         d = getattr(self, "_out_dir", None)

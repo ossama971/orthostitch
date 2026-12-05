@@ -1,0 +1,68 @@
+import os
+import shutil
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import gui  # noqa: E402
+from tests.conftest import write_hsi_fixture, write_png_fixture  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PyQt6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def test_photometric_checkbox_follows_modality(qapp, tmp_path):
+    win = gui.MainWindow()
+    assert not win.photo_chk.isChecked() and not win.photo_chk.isEnabled()
+    hsi_tiles, _ = write_hsi_fixture(tmp_path / "hsi")
+    win.bil_edit.setText(str(hsi_tiles))
+    assert win.photo_chk.isEnabled() and not win.photo_chk.isChecked()
+    win.photo_chk.setChecked(True)
+    png_tiles, _ = write_png_fixture(tmp_path / "png")
+    win.bil_edit.setText(str(png_tiles))
+    assert not win.photo_chk.isEnabled() and not win.photo_chk.isChecked()
+    win.close()
+
+
+def test_worker_passes_flag(qapp, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(gui.stitcher, "stitch", lambda *a, **kw: seen.update(kw))
+    gui.Worker("tiles", "ortho.tif", "out", "HSI", {}, photometric=True).run()
+    assert seen["photometric"] is True and seen["evaluate"] is False
+    gui.Worker("tiles", "ortho.tif", "out", "HSI", {}).run()
+    assert seen["photometric"] is False
+
+
+def test_view_toggle(qapp, corrected_photo_hsi_run):
+    run = corrected_photo_hsi_run
+    win = gui.MainWindow()
+    win.seam_viewer.set_image(run / "seam_map.png")
+    win._refresh_views(str(run), "HSI")
+    assert win.view_corrected_btn.isEnabled() and win.view_lossless_btn.isChecked()
+    assert win.rgb_viewer.current_path.name == "HSI_pano_rgb.png"
+    win.show_view("corrected")
+    assert win.rgb_viewer.current_path.name == "HSI_pano_photocorr_rgb.png"
+    assert win.view_corrected_btn.isChecked() and not win.view_lossless_btn.isChecked()
+    assert win.seam_viewer.current_path.name == "seam_map.png"
+    win.show_view("lossless")
+    assert win.rgb_viewer.current_path.name == "HSI_pano_rgb.png"
+    win.close()
+
+
+def test_view_toggle_disabled_when_file_missing(qapp, tmp_path, stitched_photo_hsi_run,
+                                                corrected_photo_hsi_run):
+    win = gui.MainWindow()
+    win._refresh_views(str(stitched_photo_hsi_run), "HSI")          # never corrected
+    assert not win.view_corrected_btn.isEnabled()
+    run = tmp_path / "run"
+    shutil.copytree(corrected_photo_hsi_run, run)
+    (run / "HSI_pano_photocorr_rgb.png").unlink()
+    win._refresh_views(str(run), "HSI")
+    assert not win.view_corrected_btn.isEnabled()
+    win.show_view("corrected")                                       # ignored: nothing to show
+    assert win.rgb_viewer.current_path.name == "HSI_pano_rgb.png"
+    win.close()

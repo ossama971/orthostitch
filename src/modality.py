@@ -257,6 +257,15 @@ def make_loader(tiles_dir):
     raise RuntimeError(f"no tiles found in {d} (expected *.bil or {IMAGE_EXTS})")
 
 
+def is_hyperspectral(tiles_dir):
+    """True when the folder holds ENVI .bil tiles (the photometric correction's
+    scope); never raises."""
+    try:
+        return any(Path(tiles_dir).glob("*.bil"))
+    except Exception:
+        return False
+
+
 def describe(tiles_dir):
     """Short human description for the GUI status line; never raises."""
     try:
