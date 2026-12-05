@@ -87,6 +87,34 @@ class RunContext:
         """Ownership labels rotated like the files on disk."""
         return np.rot90(self.label, self.rot_k)
 
+    def photometric_block(self):
+        """The placement.json "photometric" block if it was made for this stitch
+        and its corrected mosaic exists; otherwise None (with a warning when a
+        correction is present but unusable)."""
+        import photometric                       # lazy: photometric imports this module
+        block = self.report.get("photometric")
+        mosaic = photometric.corrected_paths(self.out_dir, self.name)["mosaic"]
+        reason = None
+        if block is None:
+            if mosaic.exists():
+                reason = f"{mosaic.name} has no parameters in placement.json"
+        elif block.get("run_fingerprint") != self.fingerprint:
+            reason = "it was made for a different stitch of this folder"
+        elif not mosaic.is_file():
+            reason = f"{mosaic.name} is missing"
+        if reason:
+            print(f"  warning: corrected mosaic ignored: {reason}")
+            return None
+        return block
+
+    def pano_photocorr(self):
+        """The corrected mosaic as (H, bands, W), un-rotated memmap view."""
+        import photometric
+        path = photometric.corrected_paths(self.out_dir, self.name)["mosaic"]
+        if not path.is_file():
+            raise RunError(f"corrected mosaic missing: {path}")
+        return np.rot90(envi_io.open_bil(path), -self.rot_k, axes=(0, 2))
+
 
 def load_run(out_dir, tiles_dir=None, ortho_path=None):
     """Rebuild a RunContext from an OrthoStitch output folder.

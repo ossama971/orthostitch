@@ -163,6 +163,18 @@ def stitched_photo_hsi_run(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def corrected_photo_hsi_run(tmp_path_factory, stitched_photo_hsi_run):
+    """stitched_photo_hsi_run with the photometric correction applied (both
+    mosaics + the placement.json block). Shared: copy it before modifying."""
+    import shutil
+    import photometric
+    out = tmp_path_factory.mktemp("corrected_photo_hsi_run") / "out"
+    shutil.copytree(stitched_photo_hsi_run, out)
+    photometric.run(out)
+    return out
+
+
+@pytest.fixture(scope="session")
 def stitched_rotated_run(tmp_path_factory, stitched_png_run):
     """The PNG run with its outputs rotated by rot90 k=1, as the stitcher writes
     a run whose panorama had to be turned to match the ortho.

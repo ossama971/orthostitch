@@ -105,10 +105,12 @@ def _median_step(pano, ia, ib, W):
     return np.median(np.abs(A - B), axis=0)
 
 
-def seam_visibility(ctx, max_pairs=200_000):
-    """M5: per-band seam step, texture step and their ratio (1 = invisible)."""
+def seam_visibility(ctx, max_pairs=200_000, pano=None):
+    """M5: per-band seam step, texture step and their ratio (1 = invisible).
+
+    pano: the mosaic to measure (default: the run's lossless mosaic)."""
     rng = np.random.default_rng(0)
-    pano = ctx.pano()
+    pano = ctx.pano() if pano is None else pano
     W = ctx.label.shape[1]
     sa, sb = _subsample(*seam_pairs(ctx.label), max_pairs, rng)
     ta, tb = texture_pairs(ctx.label, max_pairs, rng)

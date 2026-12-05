@@ -36,6 +36,11 @@ FIELDS = (
     "m2_mean_pct_diag", "m2_sd_pct_diag", "m2_mean_mm", "m2_sd_mm",
     "m3_nmi", "m3_ncc", "m4_pixels_checked", "m4_mismatches", "m4_bit_exact",
     "m5_median_ratio", "landmark_source", "mm_per_px",
+    # optional photometric correction (hyperspectral; empty when not applicable)
+    "m5_photocorr_median_ratio", "m7_lossless_all", "m7_photocorr_all",
+    "m7_heldout_before_all", "m7_heldout_after_all", "m7_lossless_sam_median_deg",
+    "m7_photocorr_sam_median_deg", "m8_sam_change_median_deg", "m8_gain_min",
+    "m8_gain_max", "m8_violations",
 )
 
 
@@ -97,7 +102,48 @@ def flatten(metrics):
                 "m4_bit_exact": metrics["M4"]["bit_exact"],
                 "m5_median_ratio": metrics["M5"]["median_ratio"],
                 "landmark_source": metrics["landmark_source"], "mm_per_px": s})
+    row.update(_photometric_columns(metrics))
     return {k: row.get(k) for k in FIELDS}
+
+
+def _get(d, *keys):
+    """d[k1][k2]... or None when any level is missing / None."""
+    for k in keys:
+        if not isinstance(d, dict) or d.get(k) is None:
+            return None
+        d = d[k]
+    return d
+
+
+def _photometric_columns(metrics):
+    m7, m8 = metrics.get("M7"), metrics.get("M8")
+    return {"m5_photocorr_median_ratio": _get(metrics, "M5_photocorr", "median_ratio"),
+            "m7_lossless_all": _get(m7, "lossless", "robust_sigma", "all"),
+            "m7_photocorr_all": _get(m7, "corrected", "robust_sigma", "all"),
+            "m7_heldout_before_all": _get(m7, "held_out", "before", "robust_sigma", "all"),
+            "m7_heldout_after_all": _get(m7, "held_out", "after", "robust_sigma", "all"),
+            "m7_lossless_sam_median_deg": _get(m7, "lossless", "sam_median_deg"),
+            "m7_photocorr_sam_median_deg": _get(m7, "corrected", "sam_median_deg"),
+            "m8_sam_change_median_deg": _get(m8, "sam_change_median_deg"),
+            "m8_gain_min": _get(m8, "gain_min"), "m8_gain_max": _get(m8, "gain_max"),
+            "m8_violations": _get(m8, "violations")}
+
+
+def _photometric_metrics(ctx):
+    """M5 on the corrected mosaic, M7 and M8 (design §7). Photo runs: all None."""
+    if ctx.loader.wavelengths is None:
+        return None, None, None, None
+    from eval_photometric import consistency, eval_samples, footprint
+    from photometric_model import PhotometricModel
+    samples = eval_samples(ctx)
+    m7 = {"lossless": consistency(ctx, samples=samples), "corrected": None, "held_out": None}
+    block = ctx.photometric_block()
+    if block is None:
+        return None, m7, None, None
+    model = PhotometricModel.from_dict(block)
+    m7["corrected"] = consistency(ctx, model, samples=samples)
+    m7["held_out"] = block["diagnostics"]["cv"]
+    return seam_visibility(ctx, pano=ctx.pano_photocorr()), m7, footprint(ctx, model), model
 
 
 def _write_csv(path, rows):
@@ -134,11 +180,13 @@ def run(out_dir, tiles_dir=None, ortho_path=None, landmarks="keep", n_landmarks=
     m1 = overlap_alignment(ctx)
     m2 = tre(ctx, of, lms)
     m5 = seam_visibility(ctx)
+    m5c, m7, m8, model = _photometric_metrics(ctx)
     scale = resolve_scale(out_dir, mm_per_px, ctx.fingerprint)
     m1_json = {k: v for k, v in m1.items() if k != "points"}
     m1_json["n_points"] = len(m1["points"])
     metrics = {"run": _run_facts(ctx), "M1": m1_json, "M2": m2, "M3": similarity(ctx, of),
-               "M4": lossless_exhaustive(ctx), "M5": m5, "landmark_source": source,
+               "M4": lossless_exhaustive(ctx), "M5": m5, "M5_photocorr": m5c, "M7": m7,
+               "M8": m8, "landmark_source": source,
                "mm_per_px": scale, "run_fingerprint": ctx.fingerprint,
                "config": {"n_landmarks": n_landmarks, "ortho_long_side": of.long_side,
                           "m1": m1["config"], "m2": {"template": 41, "min_ncc": 0.6,
@@ -169,6 +217,21 @@ def _print_summary(m):
     print(f"  M4 losslessness: {m['M4']['mismatches']} mismatches in "
           f"{m['M4']['pixels_checked']} pixels")
     print(f"  M5 seam visibility: median ratio {_fmt(m['M5']['median_ratio'])}")
+    if m.get("M5_photocorr"):
+        print(f"  M5 seam visibility, corrected mosaic: median ratio "
+              f"{_fmt(m['M5_photocorr']['median_ratio'])}")
+    m7 = m.get("M7") or {}
+    if m7.get("lossless"):
+        line = (f"  M7 photometric consistency: {_fmt(100 * m7['lossless']['robust_sigma']['all'], 1)}"
+                " % mismatch")
+        if m7.get("corrected"):
+            line += f" -> {_fmt(100 * m7['corrected']['robust_sigma']['all'], 1)} % corrected"
+        print(line + " (in-sample)")
+    if m.get("M8"):
+        print(f"  M8 correction footprint: spectral change "
+              f"{_fmt(m['M8']['sam_change_median_deg'])}° median, gain "
+              f"{_fmt(m['M8']['gain_min'])}–{_fmt(m['M8']['gain_max'])}, "
+              f"{m['M8']['violations']} reproducibility violations")
 
 
 TEX_COLS = (("Artwork", "artwork", None), ("Bands", "modality_bands", None),
@@ -176,7 +239,8 @@ TEX_COLS = (("Artwork", "artwork", None), ("Bands", "modality_bands", None),
             ("M1 median (px)", "m1_median_px", 2), ("M2 TRE (px)", "m2_mean_px", 2),
             ("M2 sd (px)", "m2_sd_px", 2), ("M2 (\\% diag)", "m2_mean_pct_diag", 3),
             ("M3 NMI", "m3_nmi", 3), ("M4 mismatches", "m4_mismatches", None),
-            ("M5 seam ratio", "m5_median_ratio", 2), ("Time (s)", "total_seconds", 1))
+            ("M5 seam ratio", "m5_median_ratio", 2), ("M5 corr.", "m5_photocorr_median_ratio", 2),
+            ("Time (s)", "total_seconds", 1))
 
 
 def summarize(run_dirs, out_csv):
