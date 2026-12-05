@@ -73,6 +73,7 @@ a = Analysis(
         'landmarks_tool',
         # optional photometric correction
         'photometric_model',
+        'photometric',
         'matplotlib.backends.backend_agg',
         # rawpy optional import guard: if rawpy not installed the GUI still works
         'rawpy',

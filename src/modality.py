@@ -75,6 +75,11 @@ class EnviLoader:
     def wavelengths(self):
         return self._wl
 
+    @property
+    def reflectance_scale(self):
+        """The header's reflectance scale factor (1.0 when absent)."""
+        return float(self._hdr0.get("reflectance scale factor", 1.0))
+
     def reg(self, i):
         import stitcher
         return stitcher.registration_image(self._cubes[i], self._b_lo, self._b_hi), 1.0

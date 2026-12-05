@@ -63,13 +63,43 @@ def synthetic_modality(tmp_path):
 
 HSI_WAVELENGTHS = (450, 500, 550, 600, 650, 700)
 
+# ground-truth photometric corruption of the HSI fixture (see the photometric
+# design spec): per-tile amplitudes, a shared camera-frame quadric (u^2, uv,
+# v^2) and two spectral shapes over the fixture's 6 bands
+PHOTO_TRUTH = {"amplitudes": [[0.15, 0.03], [-0.10, -0.02], [0.05, 0.0], [-0.12, 0.01]],
+               "field": [[-0.25, 0.05, 0.20], [0.05, 0.0, -0.03]],
+               "shapes": [[1.3, 1.2, 1.1, 1.0, 0.9, 0.8], [0.4, -0.2, 0.1, -0.3, 0.2, 0.0]]}
 
-def write_hsi_fixture(root, gains=None):
+
+def _photo_log_gain(p, t, x, y):
+    """(n, n_bands) log gain of tile t at tile px (x, y) for truth dict p,
+    written out independently of src/photometric_model.py."""
+    x = np.asarray(x, float).ravel()
+    y = np.asarray(y, float).ravel()
+    rho = np.hypot(TILE_W / 2.0, TILE_H / 2.0)
+    u = (x - (TILE_W - 1) / 2.0) / rho
+    v = (y - (TILE_H - 1) / 2.0) / rho
+    a = np.asarray(p["amplitudes"], float)[t]
+    c = np.asarray(p["field"], float)
+    s = np.asarray(p["shapes"], float)
+    coef = a[None, :] + np.outer(u * u, c[:, 0]) + np.outer(u * v, c[:, 1]) \
+        + np.outer(v * v, c[:, 2])                    # (n, 2)
+    return coef @ s
+
+
+def truth_log_gain(t, x, y):
+    """Ground-truth log gain PHOTO_TRUTH puts on tile t at tile px (x, y)."""
+    return _photo_log_gain(PHOTO_TRUTH, t, x, y)
+
+
+def write_hsi_fixture(root, gains=None, photometric=None):
     """The same 2x2 crops as 6-band float32 ENVI BIL cubes (+ RGB scene ortho).
 
     Bands: R, G, B, (R+G)/2, 0.7*B, mean, in [0, 1], with seeded noise
     (sigma 0.005) added to the scene before cropping so overlaps agree exactly.
     gains: {tile_index: factor} multiplies that tile's cube before writing.
+    photometric: a PHOTO_TRUTH-like dict; each tile is multiplied by its
+    exp(log gain) over its full pixel grid before writing.
     Returns (tiles_dir, ortho_path)."""
     import envi_io
     scene = _scene()
@@ -86,6 +116,10 @@ def write_hsi_fixture(root, gains=None):
         tile = cube[y:y + TILE_H, :, x:x + TILE_W]
         if gains and t in gains:
             tile = tile * np.float32(gains[t])
+        if photometric:
+            ys, xs = np.mgrid[0:TILE_H, 0:TILE_W]
+            lg = _photo_log_gain(photometric, t, xs, ys).reshape(TILE_H, TILE_W, -1)
+            tile = (tile * np.exp(lg).transpose(0, 2, 1)).astype(np.float32)
         envi_io.write_bil(tiles_dir / f"{name}.bil", tile, hdr, "synthetic test tile")
     ortho_path = root / "ortho.png"
     cv2.imwrite(str(ortho_path), cv2.cvtColor(scene, cv2.COLOR_RGB2BGR))
@@ -111,6 +145,18 @@ def stitched_hsi_run(tmp_path_factory):
     import stitcher
     root = tmp_path_factory.mktemp("hsi_run")
     tiles_dir, ortho_path = write_hsi_fixture(root)
+    out = root / "out"
+    stitcher.stitch(str(tiles_dir), str(ortho_path), str(out), "HSI", params=SYNTH_PARAMS)
+    return out
+
+
+@pytest.fixture(scope="session")
+def stitched_photo_hsi_run(tmp_path_factory):
+    """The HSI fixture corrupted with PHOTO_TRUTH, stitched without correction
+    (output prefix HSI). Shared: copy it before modifying anything inside."""
+    import stitcher
+    root = tmp_path_factory.mktemp("photo_hsi_run")
+    tiles_dir, ortho_path = write_hsi_fixture(root, photometric=PHOTO_TRUTH)
     out = root / "out"
     stitcher.stitch(str(tiles_dir), str(ortho_path), str(out), "HSI", params=SYNTH_PARAMS)
     return out
