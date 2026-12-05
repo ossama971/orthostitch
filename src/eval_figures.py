@@ -362,4 +362,7 @@ def make_figures(ctx, of, m1, landmarks, m2, m5, out_dir, m5_corr=None, model=No
     if model is not None:
         paths += [fig_photometric_model(ctx, model, out_dir / PHOTO_FIGURES[0], plt),
                   fig_photometric_seams(ctx, out_dir / PHOTO_FIGURES[1], plt)]
+    else:                                     # figures of an earlier correction are stale
+        for name in PHOTO_FIGURES:
+            (out_dir / name).unlink(missing_ok=True)
     return paths

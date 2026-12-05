@@ -100,8 +100,8 @@ class RunContext:
                 reason = f"{mosaic.name} has no parameters in placement.json"
         elif block.get("run_fingerprint") != self.fingerprint:
             reason = "it was made for a different stitch of this folder"
-        elif not mosaic.is_file():
-            reason = f"{mosaic.name} is missing"
+        else:
+            reason = photometric.corrected_problem(self.out_dir, self.name)
         if reason:
             print(f"  warning: corrected mosaic ignored: {reason}")
             return None

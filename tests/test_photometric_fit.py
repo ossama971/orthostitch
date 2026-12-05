@@ -129,3 +129,39 @@ def test_band_without_data_gets_no_correction(ctx, samples):
     s.mi[:, 5] = 0.0
     model, _ = _fit(ctx, s)
     assert np.all(np.abs(model.shapes[:, 5]) < 1e-6)
+
+
+# --- final review: camera-field observability --------------------------------
+from photometric import field_conditioning  # noqa: E402
+from photometric import Samples  # noqa: E402
+
+
+def _layout_samples(offsets, size=512, step=16, margin=8):
+    """Overlap blocks of square tiles placed by pure translation (canvas px)."""
+    rows = {k: [] for k in ("ti", "tj", "xi", "yi", "xj", "yj", "cy", "cx")}
+    for i in range(len(offsets)):
+        for j in range(i + 1, len(offsets)):
+            (ax, ay), (bx, by) = offsets[i], offsets[j]
+            x0, x1 = max(ax, bx) + margin, min(ax, bx) + size - margin
+            y0, y1 = max(ay, by) + margin, min(ay, by) + size - margin
+            for Y in range(y0, y1, step):
+                for X in range(x0, x1, step):
+                    for k, v in (("ti", i), ("tj", j), ("xi", X - ax), ("yi", Y - ay),
+                                 ("xj", X - bx), ("yj", Y - by), ("cy", Y), ("cx", X)):
+                        rows[k].append(v)
+    n = len(rows["ti"])
+    arr = {k: np.asarray(v, float) for k, v in rows.items()}
+    return Samples(mi=np.ones((n, 3)), mj=np.ones((n, 3)), ti=arr["ti"].astype(int),
+                   tj=arr["tj"].astype(int), xi=arr["xi"], yi=arr["yi"], xj=arr["xj"],
+                   yj=arr["yj"], cy=arr["cy"], cx=arr["cx"])
+
+
+def test_field_conditioning_flags_single_row_scan():
+    strip = _layout_samples([(0, 0), (350, 0), (700, 0)])         # v^2 cannot be seen
+    grid = _layout_samples([(0, 0), (350, 0), (0, 350), (350, 350)])
+    assert field_conditioning(strip, 512, 512, 3) < photometric.FIELD_MIN_CONDITION
+    assert field_conditioning(grid, 512, 512, 4) > photometric.FIELD_MIN_CONDITION
+
+
+def test_field_conditioning_of_fixture_is_fine(ctx, samples):
+    assert field_conditioning(samples, TILE_H, TILE_W, 4) > photometric.FIELD_MIN_CONDITION

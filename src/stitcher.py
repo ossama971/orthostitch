@@ -801,9 +801,12 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
     lossless_check(pano, loader.cube, label, tile_maps)
 
     step(6, "orientation + outputs")
-    import photometric as photometric_mod             # a re-stitch invalidates old corrections
-    for f in photometric_mod.remove_corrected(out_dir, name):
-        print(f"  removed stale corrected mosaic: {f.name}")
+    try:                                              # a re-stitch invalidates old corrections
+        import photometric as photometric_mod
+        for f in photometric_mod.remove_corrected(out_dir, name):
+            print(f"  removed stale corrected mosaic: {f.name}")
+    except Exception as e:                            # never fails the (lossless) stitch
+        print(f"  warning: could not remove a stale corrected mosaic: {e}")
     rgb = loader.preview(pano)                       # modality-aware (stretch only for HSI)
     rot_k, ninl, angle, overlay, ortho_rms, H_po = register_to_ortho(rgb, ortho_path)
     if rot_k != 0:
@@ -868,13 +871,15 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
     print(f"done in {now - clk['start']:.1f}s. outputs in {out_dir}")
     if photometric:                                  # opt-in; never fails the stitch
         try:
+            import photometric as photometric_mod
             photometric_mod.run(out_dir)
-        except photometric_mod.PhotometricRefused as e:
-            print(f"  photometric correction not written: {e}")
-        except Exception:
-            import traceback
-            print("  photometric correction failed (stitch outputs are complete):\n"
-                  + traceback.format_exc())
+        except Exception as e:                       # incl. a failed import of the module
+            if type(e).__name__ == "PhotometricRefused":
+                print(f"  photometric correction not written: {e}")
+            else:
+                import traceback
+                print("  photometric correction failed (stitch outputs are complete):\n"
+                      + traceback.format_exc())
     if evaluate:                                     # opt-in; never fails the stitch
         try:
             import evaluate as evaluate_mod

@@ -140,10 +140,16 @@ def _photometric_metrics(ctx):
     block = ctx.photometric_block()
     if block is None:
         return None, m7, None, None
-    model = PhotometricModel.from_dict(block)
-    m7["corrected"] = consistency(ctx, model, samples=samples)
+    try:
+        model = PhotometricModel.from_dict(block)
+        corrected = consistency(ctx, model, samples=samples)
+        m5c, m8 = seam_visibility(ctx, pano=ctx.pano_photocorr()), footprint(ctx, model)
+    except Exception as e:                 # a damaged correction must not sink the evaluation
+        print(f"  warning: corrected mosaic ignored: {type(e).__name__}: {e}")
+        return None, m7, None, None
+    m7["corrected"] = corrected
     m7["held_out"] = block["diagnostics"]["cv"]
-    return seam_visibility(ctx, pano=ctx.pano_photocorr()), m7, footprint(ctx, model), model
+    return m5c, m7, m8, model
 
 
 def _write_csv(path, rows):
@@ -205,6 +211,10 @@ def _fmt(v, nd=2):
     return "n/a" if v is None else f"{v:.{nd}f}"
 
 
+def _pct(v):
+    return _fmt(None if v is None else 100 * v, 1)
+
+
 def _print_summary(m):
     g, t = m["M1"]["global"], m["M2"]
     print(f"evaluation of {m['run']['artwork']}:")
@@ -222,10 +232,10 @@ def _print_summary(m):
               f"{_fmt(m['M5_photocorr']['median_ratio'])}")
     m7 = m.get("M7") or {}
     if m7.get("lossless"):
-        line = (f"  M7 photometric consistency: {_fmt(100 * m7['lossless']['robust_sigma']['all'], 1)}"
+        line = (f"  M7 photometric consistency: {_pct(m7['lossless']['robust_sigma']['all'])}"
                 " % mismatch")
         if m7.get("corrected"):
-            line += f" -> {_fmt(100 * m7['corrected']['robust_sigma']['all'], 1)} % corrected"
+            line += f" -> {_pct(m7['corrected']['robust_sigma']['all'])} % corrected"
         print(line + " (in-sample)")
     if m.get("M8"):
         print(f"  M8 correction footprint: spectral change "

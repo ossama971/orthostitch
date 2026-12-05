@@ -115,3 +115,35 @@ def test_summarize_mixes_runs(tmp_path, corrected_photo_hsi_run, stitched_hsi_ru
     assert len(rows) == 2
     assert rows[0]["m5_photocorr_median_ratio"] != "" and rows[1]["m5_photocorr_median_ratio"] == ""
     assert "M5 corr." in out_tex.read_text()
+
+
+# --- final review fixes --------------------------------------------------------
+def test_evaluate_survives_no_overlap_blocks(tmp_path, stitched_hsi_run, monkeypatch, capsys):
+    from dataclasses import replace
+    import photometric
+    orig = photometric.sample_overlaps
+
+    def none(ctx, *a, **kw):                   # e.g. a painting too dark for any block
+        s = orig(ctx, *a, **kw)
+        keep = np.zeros(s.n, bool)
+        return replace(s, **{k: getattr(s, k)[keep] for k in
+                             ("mi", "mj", "ti", "tj", "xi", "yi", "xj", "yj", "cy", "cx")})
+    monkeypatch.setattr(photometric, "sample_overlaps", none)
+    m = evaluate.run(_copy(stitched_hsi_run, tmp_path), figures=False)
+    assert m["M7"]["lossless"]["robust_sigma"]["all"] is None
+    assert "M7 photometric consistency: n/a" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("damage", ["no_header", "truncated"])
+def test_broken_corrected_file_skipped(tmp_path, corrected_photo_hsi_run, capsys, damage):
+    run = _copy(corrected_photo_hsi_run, tmp_path)
+    mosaic = run / "HSI_pano_photocorr.bil"
+    if damage == "no_header":
+        (run / "HSI_pano_photocorr.bil.hdr").unlink()
+    else:
+        data = mosaic.read_bytes()
+        mosaic.write_bytes(data[:len(data) // 2])
+    capsys.readouterr()
+    m = evaluate.run(run, figures=False)
+    _assert_corrected_skipped(m, capsys.readouterr().out)
+    assert m["M4"]["mismatches"] == 0                  # the rest of the evaluation still ran

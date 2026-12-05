@@ -88,3 +88,23 @@ def test_seam_picks_ranked(corrected_photo_hsi_run):
         a, b = p["mask_idx"]
         win = lab[max(cy - 3, 0):cy + 4, max(cx - 3, 0):cx + 4]
         assert (win == a).any() and (win == b).any()
+
+
+def test_stale_photo_figures_removed(corrected_photo_hsi_run, tmp_path):
+    """After a re-stitch without correction, re-evaluating must not leave the
+    old photometric figures next to the fresh ones."""
+    import json
+    import shutil
+    import evaluate
+    import photometric
+    from eval_figures import PHOTO_FIGURES
+    run = tmp_path / "run"
+    shutil.copytree(corrected_photo_hsi_run, run)
+    evaluate.run(run)
+    photometric.remove_corrected(run, "HSI")
+    rep = json.loads((run / "placement.json").read_text())
+    rep.pop("photometric")
+    (run / "placement.json").write_text(json.dumps(rep))
+    evaluate.run(run)
+    assert sorted(p.name for p in (run / "evaluation" / "figures").iterdir()) == sorted(FIGURES)
+    assert not any((run / "evaluation" / "figures" / f).exists() for f in PHOTO_FIGURES)

@@ -52,6 +52,10 @@ DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame qu
 GAIN_RANGE = (1.0 / 3.0, 3.0)
 MIN_PAIRS = 2
 MIN_BLOCKS = 200
+# the camera-frame field is fitted only when the overlaps can see all of it: the
+# smallest / largest singular value of its design columns, after projecting out the
+# tile gains (real artworks 0.43-0.77; a single row of tiles cannot see v^2: ~1e-4)
+FIELD_MIN_CONDITION = 0.05
 
 MODEL_NAME = "camera-field-quadric + tile-gain, 2 spectral shapes"
 FORMULA = "corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u², uv, v²]) * s[k][band])"
@@ -341,6 +345,41 @@ def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR):
             "after": _stats(res, valid, ci, cj, wavelengths)}
 
 
+def field_conditioning(samples, h, w, n_tiles, floor=FLOOR):
+    """How well the overlaps observe the camera-frame field: smallest / largest
+    singular value of its design columns after projecting out the tile gains
+    (0 = some field direction is invisible, e.g. v^2 in a single row of tiles)."""
+    _, valid = _log_ratio(samples, floor)
+    rows = valid.any(axis=1)
+    if rows.sum() < 3:
+        return 0.0
+    F, _ = _design(samples, h, w, n_tiles, True)
+    A, B = F[rows, :n_tiles], F[rows, n_tiles:]
+    resid = B - A @ np.linalg.lstsq(A, B, rcond=None)[0]
+    sv = np.linalg.svd(resid, compute_uv=False)
+    return float(sv.min() / sv.max()) if sv.max() > 0 else 0.0
+
+
+def tile_groups(samples, n_tiles, floor=FLOOR):
+    """Groups of tiles connected through usable overlap blocks (singletons are
+    tiles without any)."""
+    _, valid = _log_ratio(samples, floor)
+    used = valid.any(axis=1)
+    parent = list(range(n_tiles))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for i, j in set(zip(samples.ti[used].tolist(), samples.tj[used].tolist())):
+        parent[find(i)] = find(j)
+    groups = {}
+    for t in range(n_tiles):
+        groups.setdefault(find(t), []).append(t)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
 # ----------------------------------------------------------------------------
 # apply (design §4)
 # ----------------------------------------------------------------------------
@@ -419,15 +458,33 @@ def valid_corrected_preview(out_dir, name):
     block = report.get("photometric")
     paths = corrected_paths(out_dir, name)
     if (not block or block.get("run_fingerprint") != run_fingerprint(report)
-            or not paths["mosaic"].is_file() or not paths["preview"].is_file()):
+            or corrected_problem(out_dir, name) or not paths["preview"].is_file()):
         return None
     return paths["preview"]
+
+
+def corrected_problem(out_dir, name):
+    """Why the corrected mosaic cannot be read (missing, no header, wrong size),
+    or None when it is complete."""
+    paths = corrected_paths(out_dir, name)
+    if not paths["mosaic"].is_file():
+        return f"{paths['mosaic'].name} is missing"
+    try:
+        hdr = envi_io.read_hdr(paths["header"])
+        dtype = np.dtype(envi_io.DTYPE_MAP[int(hdr["data type"])])
+        size = int(hdr["lines"]) * int(hdr["samples"]) * int(hdr["bands"]) * dtype.itemsize
+    except (OSError, ValueError, KeyError):
+        return f"{paths['header'].name} is missing or unreadable"
+    if paths["mosaic"].stat().st_size != size:
+        return f"{paths['mosaic'].name} is incomplete ({paths['mosaic'].stat().st_size} of {size} bytes)"
+    return None
 
 
 def _constants():
     """The sampling, fit and guard constants this correction was made with."""
     names = ("BLOCK", "MARGIN", "BRIGHT", "FLOOR", "FLAT_KEEP", "MAX_BLOCKS_PER_PAIR",
-             "OUTLIER_FRAC", "CV_CELL", "N_SHAPES", "GAIN_RANGE", "MIN_PAIRS", "MIN_BLOCKS")
+             "OUTLIER_FRAC", "CV_CELL", "N_SHAPES", "GAIN_RANGE", "MIN_PAIRS", "MIN_BLOCKS",
+             "FIELD_MIN_CONDITION")
     g = globals()
     return {n: list(g[n]) if isinstance(g[n], tuple) else g[n] for n in names}
 
@@ -465,11 +522,24 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
     n_pairs = len(set(zip(samples.ti.tolist(), samples.tj.tolist())))
     if n_pairs < MIN_PAIRS or samples.n < MIN_BLOCKS:
         raise PhotometricRefused(f"too little overlap data ({n_pairs} pairs, {samples.n} blocks)")
-    fallback = None
-    model, info = fit(samples, h, w, tiles, wl, use_field=True, floor=floor)
-    if not plausible(model, h, w):
+    groups = [g for g in tile_groups(samples, len(tiles), floor) if len(g) > 1]
+    if len(groups) > 1:
+        names = "; ".join("{" + ", ".join(tiles[t] for t in g) + "}" for g in groups)
+        raise PhotometricRefused(f"overlap blocks split the tiles into {len(groups)} groups "
+                                 f"whose relative brightness cannot be measured: {names}")
+    fallback, notes = None, []
+    conditioning = field_conditioning(samples, h, w, len(tiles), floor)
+    if conditioning < FIELD_MIN_CONDITION:
         fallback = "no_camera_field"
-        model, info = fit(samples, h, w, tiles, wl, use_field=False, floor=floor)
+        notes.append(f"camera-frame field not observable from these overlaps (conditioning "
+                     f"{conditioning:.2g} < {FIELD_MIN_CONDITION}); fitted gains per tile only")
+    model, info = fit(samples, h, w, tiles, wl, use_field=fallback is None, floor=floor)
+    if not plausible(model, h, w):
+        if fallback is None:
+            fallback = "no_camera_field"
+            notes.append("the camera-frame field gave implausible gains; fitted gains per "
+                         "tile only")
+            model, info = fit(samples, h, w, tiles, wl, use_field=False, floor=floor)
         if not plausible(model, h, w):
             lo, hi = gain_range(model, h, w)
             raise PhotometricRefused(f"implausible gains (range {lo:.2f}–{hi:.2f}, allowed "
@@ -480,13 +550,14 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
                                  f"{_pct(cv['before']['robust_sigma']['all'])} -> "
                                  f"{_pct(cv['after']['robust_sigma']['all'])})")
     files = write_corrected(ctx, model)
-    warnings = [f"tile {n} has no usable overlap; gain left at the average"
-                for n in info["unlinked_tiles"]]
+    warnings = notes + [f"tile {n} has no usable overlap; gain left at the average"
+                        for n in info["unlinked_tiles"]]
     block = {"model": MODEL_NAME, "version": 1, "run_fingerprint": ctx.fingerprint,
              "formula": FORMULA, "gauge": GAUGE, **model.to_dict(), "files": files,
              "fallback_used": fallback, "warnings": warnings,
              "diagnostics": {"cv": cv, "n_pairs": n_pairs, "n_blocks": samples.n,
                              "shape_energy": info["shape_energy"],
+                             "field_conditioning": float(conditioning),
                              "seconds": round(time.time() - t0, 3)},
              "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
              "orthostitch_version": stitcher._version(), "constants": _constants()}
@@ -497,7 +568,7 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
     print(f"  inter-tile spectral angle {_deg(b['sam_median_deg'])} -> "
           f"{_deg(a['sam_median_deg'])} (median)")
     if fallback:
-        print(f"  fallback: {fallback} (the camera-frame field gave implausible gains)")
+        print(f"  fallback: {fallback}")
     for msg in warnings:
         print(f"  warning: {msg}")
     print(f"  wrote {files['mosaic']} and {files['preview']} (lossless mosaic unchanged)")

@@ -13,7 +13,7 @@ BLOCK_KEYS = {"model", "version", "run_fingerprint", "formula", "gauge", "tiles"
               "spectral_shapes", "tile_amplitudes", "camera_field", "normalisation", "files",
               "fallback_used", "warnings", "diagnostics", "date", "orthostitch_version",
               "constants"}
-DIAG_KEYS = {"cv", "n_pairs", "n_blocks", "shape_energy", "seconds"}
+DIAG_KEYS = {"cv", "n_pairs", "n_blocks", "shape_energy", "seconds", "field_conditioning"}
 
 
 def _copy(src, tmp_path, name="run"):
@@ -231,3 +231,57 @@ def test_photometric_runs_before_evaluate(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluate, "run", lambda *a, **kw: calls.append("evaluate"))
     _stitch(tmp_path, photometric=True, evaluate=True)
     assert calls == ["photometric", "evaluate"]
+
+
+# --- final review fixes --------------------------------------------------------
+from dataclasses import replace  # noqa: E402
+
+SAMPLE_FIELDS = ("mi", "mj", "ti", "tj", "xi", "yi", "xj", "yj", "cy", "cx")
+
+
+def _filtered_sampler(monkeypatch, keep_fn):
+    orig = photometric.sample_overlaps
+
+    def sampler(ctx, *a, **kw):
+        s = orig(ctx, *a, **kw)
+        keep = keep_fn(s)
+        return replace(s, **{k: getattr(s, k)[keep] for k in SAMPLE_FIELDS})
+    monkeypatch.setattr(photometric, "sample_overlaps", sampler)
+
+
+def test_unobservable_field_falls_back(tmp_path, stitched_photo_hsi_run, monkeypatch, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    monkeypatch.setattr(photometric, "field_conditioning", lambda *a, **kw: 1e-4)
+    block = photometric.run(run)
+    assert block["fallback_used"] == "no_camera_field"
+    assert np.all(np.asarray(block["camera_field"]) == 0)
+    assert any("not observable" in w for w in block["warnings"])
+    assert block["diagnostics"]["field_conditioning"] == pytest.approx(1e-4)
+    assert "not observable" in capsys.readouterr().out
+
+
+def test_disconnected_tile_groups_refused(tmp_path, stitched_photo_hsi_run, monkeypatch, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    _filtered_sampler(monkeypatch, lambda s: ((s.ti == 0) & (s.tj == 1)) | ((s.ti == 2) & (s.tj == 3)))
+    assert photometric.main(["--run", str(run)]) == 2
+    assert "split the tiles into 2 groups" in capsys.readouterr().err
+    assert _no_corrected_files(run, "HSI") and "photometric" not in _report(run)
+
+
+def test_broken_corrected_files_not_offered(tmp_path, corrected_photo_hsi_run):
+    run = _copy(corrected_photo_hsi_run, tmp_path, "nohdr")
+    (run / "HSI_pano_photocorr.bil.hdr").unlink()
+    assert photometric.valid_corrected_preview(run, "HSI") is None
+    run = _copy(corrected_photo_hsi_run, tmp_path, "short")
+    data = (run / "HSI_pano_photocorr.bil").read_bytes()
+    (run / "HSI_pano_photocorr.bil").write_bytes(data[:len(data) // 2])
+    assert photometric.valid_corrected_preview(run, "HSI") is None
+
+
+def test_stale_cleanup_failure_does_not_fail_stitch(tmp_path, monkeypatch, capsys):
+    def locked(*a, **kw):
+        raise PermissionError("file is open in another program")
+    monkeypatch.setattr(photometric, "remove_corrected", locked)
+    out, report = _stitch(tmp_path)
+    assert report["artwork"] == "HSI" and all((out / f).is_file() for f in LOSSLESS)
+    assert "could not remove a stale corrected mosaic" in capsys.readouterr().out
