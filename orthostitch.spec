@@ -71,6 +71,8 @@ a = Analysis(
         'eval_spectra',
         'eval_figures',
         'landmarks_tool',
+        # optional photometric correction
+        'photometric_model',
         'matplotlib.backends.backend_agg',
         # rawpy optional import guard: if rawpy not installed the GUI still works
         'rawpy',
