@@ -712,7 +712,7 @@ def _version():
 # main entry point
 # ----------------------------------------------------------------------------
 def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, params=None,
-           evaluate=False):
+           evaluate=False, photometric=False):
     """Run the full V3 ortho-anchored pipeline. Writes outputs to `out_dir`.
 
     Accepts any modality folder (ENVI BIL, or PNG/JPG/TIFF/NEF image tiles);
@@ -720,6 +720,9 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
     progress_cb(stage:int, total:int, msg:str) is called at each stage (1..6).
     params: optional {name: value} overrides for the tunable thresholds
             (see TUNABLE_PARAMS); missing keys keep their defaults.
+    evaluate / photometric: opt-in post-steps on the finished run folder
+            (photometric correction first, so the evaluation sees both mosaics);
+            neither can fail the stitch.
     Returns the placement report dict."""
     apply_params(get_default_params())              # reset any previous overrides
     apply_params(params)                            # then apply this run's overrides
@@ -798,6 +801,9 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
     lossless_check(pano, loader.cube, label, tile_maps)
 
     step(6, "orientation + outputs")
+    import photometric as photometric_mod             # a re-stitch invalidates old corrections
+    for f in photometric_mod.remove_corrected(out_dir, name):
+        print(f"  removed stale corrected mosaic: {f.name}")
     rgb = loader.preview(pano)                       # modality-aware (stretch only for HSI)
     rot_k, ninl, angle, overlay, ortho_rms, H_po = register_to_ortho(rgb, ortho_path)
     if rot_k != 0:
@@ -860,6 +866,15 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
     (out_dir / "placement.json").write_text(json.dumps(report, indent=2))
     print(f"  [stage 6 took {stage_seconds['6']:.1f}s]")
     print(f"done in {now - clk['start']:.1f}s. outputs in {out_dir}")
+    if photometric:                                  # opt-in; never fails the stitch
+        try:
+            photometric_mod.run(out_dir)
+        except photometric_mod.PhotometricRefused as e:
+            print(f"  photometric correction not written: {e}")
+        except Exception:
+            import traceback
+            print("  photometric correction failed (stitch outputs are complete):\n"
+                  + traceback.format_exc())
     if evaluate:                                     # opt-in; never fails the stitch
         try:
             import evaluate as evaluate_mod
@@ -880,8 +895,12 @@ def main():
     ap.add_argument("--name", required=True, help="artwork name (output filename prefix)")
     ap.add_argument("--evaluate", action="store_true",
                     help="run the evaluation (src/evaluate.py) after stitching")
+    ap.add_argument("--photometric", action="store_true",
+                    help="hyperspectral only: also write a photometrically corrected mosaic "
+                         "(<name>_pano_photocorr.bil) next to the lossless one")
     args = ap.parse_args()
-    stitch(args.tiles, args.ortho, args.out, args.name, evaluate=args.evaluate)
+    stitch(args.tiles, args.ortho, args.out, args.name, evaluate=args.evaluate,
+           photometric=args.photometric)
 
 
 if __name__ == "__main__":

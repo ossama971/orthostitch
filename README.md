@@ -152,6 +152,39 @@ All six pipeline stages print progress to stdout:
 [6/6] writing outputs …        done  (2.1 s)
 ```
 
+### Photometric correction (optional, hyperspectral)
+
+Overlapping hyperspectral tiles often disagree in brightness, so seams stay visible
+in the lossless mosaic. The optional photometric correction fits, from the tile
+overlaps, one gain per tile plus a brightness pattern in the camera frame shared
+by every snapshot (e.g. from a white reference taken once under fixed lamps), both
+along two shared spectral shapes. It then writes a **separate, clearly labelled**
+corrected mosaic. The lossless mosaic is always written as well and never changes.
+
+```bash
+# stitch and correct in one go (off by default)
+python hsi_stitcher/src/stitcher.py --tiles … --ortho … --out … --name MyArtwork --photometric
+
+# or correct an existing run folder
+python hsi_stitcher/src/photometric.py --run /path/to/output
+```
+
+In the GUI, tick **Photometric correction** before stitching; after the run the
+**Lossless | Corrected** switch above the pseudo-RGB preview flips between the two.
+
+- Outputs: `<name>_pano_photocorr.bil` (+ `.hdr`, whose description starts with
+  "PHOTOMETRICALLY CORRECTED (not lossless)") and `<name>_pano_photocorr_rgb.png`
+  (same contrast stretch as the lossless preview, so the two compare directly).
+- Every parameter (spectral shapes, tile amplitudes, camera-frame field, the
+  formula, cross-validated before/after diagnostics) is stored in the
+  `"photometric"` block of `placement.json`, so the correction is reproducible and
+  can be undone (to float precision).
+- The correction is refused, and nothing is written, when the overlaps are too
+  small, the fitted gains are implausible (outside 0.5–2×), or it would not improve
+  held-out consistency between tiles. A refusal never fails the stitch.
+- Re-stitching a folder removes a previous corrected mosaic of the same name.
+- Hyperspectral (ENVI) runs only for now; photographic modalities are not supported.
+
 ---
 
 ## Pipeline architecture
@@ -227,6 +260,7 @@ The *Reset to defaults* button restores all values; changes only apply to the ne
 | `seam_map.png` | Per-pixel tile ownership map (Voronoi seams, one color per tile) |
 | `<name>_rgb_vs_seam.png` | Side-by-side: pseudo-RGB preview and seam map |
 | `ortho_overlay.png` | 50 % alpha blend of the panorama warped onto the ortho (registration quality check) |
+| `<name>_pano_photocorr.bil` + `.hdr`, `<name>_pano_photocorr_rgb.png` | Optional photometrically corrected mosaic and preview (`--photometric`, hyperspectral only; not lossless) |
 | `placement.json` | Full registration record: homographies, k₁/k₂, per-pair RMS, anchor inlier counts, per-stage timing, pano-to-ortho homography |
 
 `placement.json` is the primary diagnostic: the `"rms_px"` value per tile pair and
@@ -407,6 +441,9 @@ hsi_stitcher/
 │   │                       (PNG/TIFF/JPEG/NEF); auto-detection by extension
 │   ├── envi_io.py          Lightweight ENVI BIL reader/writer (header parsing, memmap)
 │   ├── ortho.py            Ortho reference loader (caches decoded grayscale at target px)
+│   ├── photometric.py      Optional photometric correction: overlap sampling, fit,
+│   │                       guards, corrected mosaic, CLI
+│   ├── photometric_model.py  The gain model (tile gains, camera-frame field, spectral shapes)
 │   ├── rthook_cv2.py       PyInstaller runtime hook (fixes cv2 recursion in bundles)
 │   └── __init__.py
 ├── tests/

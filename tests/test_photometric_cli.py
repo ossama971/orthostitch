@@ -147,3 +147,67 @@ def test_remove_corrected(tmp_path, stitched_photo_hsi_run):
     assert not any(p.exists() for p in paths.values())
     assert photometric.remove_corrected(run, "HSI") == []
     assert photometric.valid_corrected_preview(run, "HSI") is None
+
+
+# --- Task 6: stitch hook and stale-file cleanup -------------------------------
+import evaluate  # noqa: E402
+import stitcher  # noqa: E402
+from tests.conftest import PHOTO_TRUTH, SYNTH_PARAMS, write_hsi_fixture  # noqa: E402
+
+LOSSLESS = ("HSI_pano.bil", "HSI_pano_rgb.png", "seam_map.png", "placement.json")
+
+
+def _stitch(tmp_path, **kw):
+    tiles, ortho = write_hsi_fixture(tmp_path, photometric=PHOTO_TRUTH)
+    out = tmp_path / "out"
+    report = stitcher.stitch(str(tiles), str(ortho), str(out), "HSI", params=SYNTH_PARAMS, **kw)
+    return out, report
+
+
+def test_off_by_default(stitched_hsi_run):
+    assert _no_corrected_files(stitched_hsi_run, "HSI")
+    assert "photometric" not in _report(stitched_hsi_run)
+
+
+def test_stitch_photometric_hook(tmp_path):
+    out, _ = _stitch(tmp_path, photometric=True)
+    assert photometric.valid_corrected_preview(out, "HSI") is not None
+    assert _report(out)["photometric"]["run_fingerprint"] == load_run(out).fingerprint
+
+
+def test_stitch_survives_photometric_error(tmp_path, monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(photometric, "run", boom)
+    out, report = _stitch(tmp_path, photometric=True)
+    assert report["artwork"] == "HSI"
+    assert all((out / f).is_file() for f in LOSSLESS)
+    assert "photometric correction failed" in capsys.readouterr().out
+
+
+def test_stitch_reports_refusal(tmp_path, monkeypatch, capsys):
+    def refuse(*a, **kw):
+        raise photometric.PhotometricRefused("too little overlap data (1 pairs, 3 blocks)")
+    monkeypatch.setattr(photometric, "run", refuse)
+    out, _ = _stitch(tmp_path, photometric=True)
+    assert all((out / f).is_file() for f in LOSSLESS)
+    assert ("photometric correction not written: too little overlap data"
+            in capsys.readouterr().out)
+
+
+def test_restitch_removes_stale_correction(tmp_path, capsys):
+    out, _ = _stitch(tmp_path, photometric=True)
+    assert not _no_corrected_files(out, "HSI")
+    tiles, ortho = tmp_path / "HSI", tmp_path / "ortho.png"
+    capsys.readouterr()
+    stitcher.stitch(str(tiles), str(ortho), str(out), "HSI", params=SYNTH_PARAMS)
+    assert _no_corrected_files(out, "HSI") and "photometric" not in _report(out)
+    assert "removed stale corrected mosaic" in capsys.readouterr().out
+
+
+def test_photometric_runs_before_evaluate(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(photometric, "run", lambda *a, **kw: calls.append("photometric"))
+    monkeypatch.setattr(evaluate, "run", lambda *a, **kw: calls.append("evaluate"))
+    _stitch(tmp_path, photometric=True, evaluate=True)
+    assert calls == ["photometric", "evaluate"]
