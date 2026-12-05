@@ -275,42 +275,49 @@ def photometric_seam_picks(ctx, n=3):
     return picks[:n]
 
 
-def fig_photometric_model(ctx, model, path, plt):
-    """Spectral shapes, the camera-frame field of each shape, and per-tile
-    amplitudes of the first shape on the mosaic layout."""
+def fig_photometric_model(ctx, model, path, plt, wavelengths=(450.0, 650.0)):
+    """Spectral shapes; the shared camera-frame gain over the sensor at two
+    wavelengths; each tile's gain at its sensor centre on the mosaic layout."""
     import stitcher
-    from photometric_model import monomials
     fig, axes = plt.subplots(1, 4, figsize=(17, 3.8))
     wl = np.asarray(model.wavelengths, float)
     for k, s in enumerate(model.shapes):
         axes[0].plot(wl, s, "-", label=f"shape {k + 1}")
     axes[0].axhline(0, color="gray", lw=0.8)
     axes[0].set_xlabel("wavelength (nm)")
-    axes[0].set_title("shared spectral shapes", fontsize=9)
+    axes[0].set_title("shared spectral shapes (unit length)", fontsize=9)
     axes[0].legend(fontsize=8)
     h, w = ctx.loader.shape
     gx, gy = np.meshgrid(np.linspace(0, w - 1, 64), np.linspace(0, h - 1, 64))
-    mono = monomials((gx - model.cx) / model.rho, (gy - model.cy) / model.rho)
-    for k in range(min(2, model.field.shape[0])):
-        ax = axes[1 + k]
-        img = np.exp(mono @ model.field[k]).reshape(gx.shape)
-        im = ax.imshow(img, cmap="coolwarm", extent=(0, w, h, 0))
-        fig.colorbar(im, ax=ax, fraction=0.046)
-        ax.set_title(f"camera-frame field, shape {k + 1} (sensor px)", fontsize=9)
+    field = np.exp(model.field_log_gain(gx, gy))                    # (64*64, bands)
+    bands = [int(np.argmin(np.abs(wl - lam))) for lam in wavelengths]
+    lo, hi = float(field[:, bands].min()), float(field[:, bands].max())
+    lim = max(abs(np.log(lo)), abs(np.log(hi)), 1e-3)
+    for ax, b in zip(axes[1:3], bands):
+        im = ax.imshow(field[:, b].reshape(gx.shape), cmap="coolwarm", extent=(0, w, h, 0),
+                       vmin=float(np.exp(-lim)), vmax=float(np.exp(lim)))
+        fig.colorbar(im, ax=ax, fraction=0.046, label="gain")
+        ax.set_title(f"camera-frame gain at {wl[b]:.0f} nm (sensor px)", fontsize=9)
     ax = axes[3]
     ax.imshow((ctx.rgb() * 0.45).astype(np.uint8))
     centre = np.float32([ctx.g.c])
     pts = np.array([stitcher.project(ctx.Hc[t], stitcher.undistort_pts(centre, ctx.k, ctx.g))[0]
                     for t in range(len(model.tiles))])
     xy = _rot_pts(pts, ctx.rot_k, ctx.label.shape)
-    amp = model.amplitudes[:, 0]
-    lim = max(float(np.abs(amp).max()), 1e-6)
-    sc = ax.scatter(xy[:, 0], xy[:, 1], c=amp, cmap="coolwarm", vmin=-lim, vmax=lim, s=120,
-                    edgecolors="white")
-    fig.colorbar(sc, ax=ax, fraction=0.046, label="amplitude of shape 1")
-    ax.set_title("per-tile amplitude (shape 1)", fontsize=9)
+    b = bands[-1]
+    gains = np.exp(model.amplitudes @ model.shapes[:, b])            # field is 0 at the centre
+    lim = max(float(np.abs(np.log(gains)).max()), 1e-3)
+    sc = ax.scatter(xy[:, 0], xy[:, 1], c=gains, cmap="coolwarm", s=120, edgecolors="white",
+                    norm=_log_norm(lim))
+    fig.colorbar(sc, ax=ax, fraction=0.046, label=f"gain at {wl[b]:.0f} nm")
+    ax.set_title("per-tile gain at its sensor centre", fontsize=9)
     ax.axis("off")
     return _save(fig, plt, path)
+
+
+def _log_norm(lim):
+    from matplotlib.colors import LogNorm
+    return LogNorm(vmin=float(np.exp(-lim)), vmax=float(np.exp(lim)))
 
 
 def fig_photometric_seams(ctx, path, plt, size=160):

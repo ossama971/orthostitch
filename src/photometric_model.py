@@ -58,6 +58,13 @@ class PhotometricModel:
         """(n, n_bands) log G of tile t at sensor px (x, y), float64."""
         return self.coefficients(t, x, y) @ self.shapes
 
+    def field_log_gain(self, x, y):
+        """(n, n_bands) the shared camera-frame part of log G at sensor px
+        (x, y), the same for every tile (0 at the sensor centre)."""
+        u = (np.asarray(x, float).ravel() - self.cx) / self.rho
+        v = (np.asarray(y, float).ravel() - self.cy) / self.rho
+        return (monomials(u, v) @ self.field.T) @ self.shapes
+
     def to_dict(self):
         return {
             "tiles": list(self.tiles),

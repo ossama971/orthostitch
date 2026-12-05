@@ -66,3 +66,20 @@ def test_gain_range_includes_corners():
     lo, hi = gain_range(m, H, W)
     assert lo == pytest.approx(1.0, abs=1e-12)
     assert hi == pytest.approx(math.exp(0.5 * uc * uc), rel=1e-12)
+
+
+def test_field_log_gain_is_the_shared_camera_part():
+    """The camera-frame part of log G is the same for every tile; the rest is
+    the tile's amplitude along the shapes."""
+    rng = np.random.default_rng(2)
+    m = _model(rng.normal(size=(2, 4)), rng.normal(0, .2, (2, 2)), rng.normal(0, .3, (2, 3)))
+    x, y = np.array([0.0, 100.0, 511.0]), np.array([511.0, 30.0, 0.0])
+    f = m.field_log_gain(x, y)
+    for t in range(2):
+        np.testing.assert_allclose(m.log_gain(t, x, y) - f,
+                                   np.broadcast_to(m.amplitudes[t] @ m.shapes, f.shape), atol=1e-12)
+    u, v = (511.0 - 255.5) / RHO, (0.0 - 255.5) / RHO       # third point by hand
+    want = sum((m.field[k, 0] * u * u + m.field[k, 1] * u * v + m.field[k, 2] * v * v)
+               * m.shapes[k] for k in range(2))
+    np.testing.assert_allclose(f[2], want, atol=1e-12)
+    np.testing.assert_allclose(m.field_log_gain([255.5], [255.5]), 0.0, atol=1e-12)
