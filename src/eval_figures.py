@@ -14,6 +14,8 @@ import numpy as np
 FIGURES = ("landmarks.png", "tre_vectors.png", "overlap_error_map.png",
            "ortho_checkerboard.png", "ortho_curtain.png", "seam_crops.png",
            "seam_visibility.png")
+# written only for runs with a valid photometric correction
+PHOTO_FIGURES = ("photometric_model.png", "photometric_seams.png")
 DPI = 200
 ARROW_GAIN = 20                       # error vectors drawn x20
 
@@ -216,33 +218,141 @@ def fig_seam_crops(ctx, m1, path, plt, size=160):
     return _save(fig, plt, path)
 
 
-def fig_seam_visibility(ctx, m5, path, plt):
-    fig, ax = plt.subplots(figsize=(7, 3.6))
+def _m5_curve(m5):
     rows = [r for r in m5.get("per_band", []) if r["ratio"] is not None]
-    if rows:
-        wl = [r["wavelength_nm"] for r in rows]
-        x = wl if all(w is not None for w in wl) else [r["band"] for r in rows]
-        ax.plot(x, [r["ratio"] for r in rows], "-o", ms=3, color="tab:blue")
+    wl = [r["wavelength_nm"] for r in rows]
+    x = wl if rows and all(w is not None for w in wl) else [r["band"] for r in rows]
+    return x, [r["ratio"] for r in rows], bool(rows) and x is wl
+
+
+def fig_seam_visibility(ctx, m5, path, plt, m5_corr=None):
+    fig, ax = plt.subplots(figsize=(7, 3.6))
+    x, y, is_wl = _m5_curve(m5)
+    if x:
+        label = "lossless" if m5_corr else None
+        ax.plot(x, y, "-o", ms=3, color="tab:blue", label=label)
+        title = f"seam visibility (1 = invisible); median {m5['median_ratio']:.2f}"
+        if m5_corr:
+            xc, yc, _ = _m5_curve(m5_corr)
+            ax.plot(xc, yc, "-o", ms=3, color="tab:orange", label="photometrically corrected")
+            ax.legend(fontsize=8)
+            title += f" -> {m5_corr['median_ratio']:.2f} corrected"
         ax.axhline(1.0, ls="--", color="gray", lw=1)
-        ax.set_xlabel("wavelength (nm)" if x is wl else "channel")
+        ax.set_xlabel("wavelength (nm)" if is_wl else "channel")
         ax.set_ylabel("seam step / texture step")
-        ax.set_title(f"seam visibility (1 = invisible); median {m5['median_ratio']:.2f}",
-                     fontsize=9)
+        ax.set_title(title, fontsize=9)
     else:
         _note(ax, "no seams to measure")
     return _save(fig, plt, path)
 
 
-def make_figures(ctx, of, m1, landmarks, m2, m5, out_dir):
-    """Write the seven evaluation figures into out_dir; returns their paths."""
+def photometric_seam_picks(ctx, n=3):
+    """Tile pairs sharing a seam, ranked by the median |grey step| across their
+    seam in the lossless preview (post-rotation), worst first; each with a
+    seam pixel as centre."""
+    gray = cv2.cvtColor(ctx.rgb(), cv2.COLOR_RGB2GRAY).astype(np.float64)
+    lab = ctx.label_post()
+    steps = {}
+    for la, lb, ga, gb in ((lab[:, :-1], lab[:, 1:], gray[:, :-1], gray[:, 1:]),
+                           (lab[:-1, :], lab[1:, :], gray[:-1, :], gray[1:, :])):
+        m = (la >= 0) & (lb >= 0) & (la != lb)
+        a, b = np.minimum(la[m], lb[m]), np.maximum(la[m], lb[m])
+        d = np.abs(ga[m] - gb[m])
+        for key in set(zip(a.tolist(), b.tolist())):
+            sel = (a == key[0]) & (b == key[1])
+            steps.setdefault(key, []).append(d[sel])
+    names = ctx.loader.names
+    picks = []
+    for (ia, ib), parts in steps.items():
+        ys, xs = np.nonzero(_seam_mask(lab, ia, ib))
+        if ys.size == 0:
+            continue
+        order = np.lexsort((xs, ys))
+        k = order[len(ys) // 2]
+        picks.append({"pair": f"{names[ia]}-{names[ib]}", "centre": (int(xs[k]), int(ys[k])),
+                      "mask_idx": (ia, ib), "step": float(np.median(np.concatenate(parts)))})
+    picks.sort(key=lambda p: -p["step"])
+    return picks[:n]
+
+
+def fig_photometric_model(ctx, model, path, plt):
+    """Spectral shapes, the camera-frame field of each shape, and per-tile
+    amplitudes of the first shape on the mosaic layout."""
+    import stitcher
+    from photometric_model import monomials
+    fig, axes = plt.subplots(1, 4, figsize=(17, 3.8))
+    wl = np.asarray(model.wavelengths, float)
+    for k, s in enumerate(model.shapes):
+        axes[0].plot(wl, s, "-", label=f"shape {k + 1}")
+    axes[0].axhline(0, color="gray", lw=0.8)
+    axes[0].set_xlabel("wavelength (nm)")
+    axes[0].set_title("shared spectral shapes", fontsize=9)
+    axes[0].legend(fontsize=8)
+    h, w = ctx.loader.shape
+    gx, gy = np.meshgrid(np.linspace(0, w - 1, 64), np.linspace(0, h - 1, 64))
+    mono = monomials((gx - model.cx) / model.rho, (gy - model.cy) / model.rho)
+    for k in range(min(2, model.field.shape[0])):
+        ax = axes[1 + k]
+        img = np.exp(mono @ model.field[k]).reshape(gx.shape)
+        im = ax.imshow(img, cmap="coolwarm", extent=(0, w, h, 0))
+        fig.colorbar(im, ax=ax, fraction=0.046)
+        ax.set_title(f"camera-frame field, shape {k + 1} (sensor px)", fontsize=9)
+    ax = axes[3]
+    ax.imshow((ctx.rgb() * 0.45).astype(np.uint8))
+    centre = np.float32([ctx.g.c])
+    pts = np.array([stitcher.project(ctx.Hc[t], stitcher.undistort_pts(centre, ctx.k, ctx.g))[0]
+                    for t in range(len(model.tiles))])
+    xy = _rot_pts(pts, ctx.rot_k, ctx.label.shape)
+    amp = model.amplitudes[:, 0]
+    lim = max(float(np.abs(amp).max()), 1e-6)
+    sc = ax.scatter(xy[:, 0], xy[:, 1], c=amp, cmap="coolwarm", vmin=-lim, vmax=lim, s=120,
+                    edgecolors="white")
+    fig.colorbar(sc, ax=ax, fraction=0.046, label="amplitude of shape 1")
+    ax.set_title("per-tile amplitude (shape 1)", fontsize=9)
+    ax.axis("off")
+    return _save(fig, plt, path)
+
+
+def fig_photometric_seams(ctx, path, plt, size=160):
+    """Lossless (top) vs corrected (bottom) preview crops at the seams with
+    the largest lossless brightness step."""
+    import photometric
+    picks = photometric_seam_picks(ctx)
+    corr = cv2.imread(str(photometric.corrected_paths(ctx.out_dir, ctx.name)["preview"]))
+    rows = [("lossless", ctx.rgb()),
+            ("corrected", None if corr is None else cv2.cvtColor(corr, cv2.COLOR_BGR2RGB))]
+    fig, axes = plt.subplots(2, 3, figsize=(12, 8.4))
+    for ax in axes.ravel():
+        ax.axis("off")
+    if not picks:
+        _note(axes[0, 1], "no seams to show")
+    for c, p in enumerate(picks):
+        cx, cy = p["centre"]
+        y0, x0 = max(cy - size // 2, 0), max(cx - size // 2, 0)
+        for r, (label, img) in enumerate(rows):
+            if img is None:
+                _note(axes[r, c], "corrected preview missing")
+                continue
+            axes[r, c].imshow(img[y0:y0 + size, x0:x0 + size], interpolation="nearest")
+            axes[r, c].set_title(f"{label}: {p['pair']}", fontsize=8)
+    return _save(fig, plt, path)
+
+
+def make_figures(ctx, of, m1, landmarks, m2, m5, out_dir, m5_corr=None, model=None):
+    """Write the seven evaluation figures into out_dir (plus PHOTO_FIGURES when
+    a photometric correction `model` is given); returns their paths."""
     plt = _plt()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     f = {n: out_dir / n for n in FIGURES}
-    return [fig_landmarks(ctx, of, landmarks, f["landmarks.png"], plt),
-            fig_tre_vectors(ctx, landmarks, m2, f["tre_vectors.png"], plt),
-            fig_overlap_map(ctx, m1, f["overlap_error_map.png"], plt),
-            fig_checkerboard(ctx, of, f["ortho_checkerboard.png"], plt),
-            fig_curtain(ctx, of, f["ortho_curtain.png"], plt),
-            fig_seam_crops(ctx, m1, f["seam_crops.png"], plt),
-            fig_seam_visibility(ctx, m5, f["seam_visibility.png"], plt)]
+    paths = [fig_landmarks(ctx, of, landmarks, f["landmarks.png"], plt),
+             fig_tre_vectors(ctx, landmarks, m2, f["tre_vectors.png"], plt),
+             fig_overlap_map(ctx, m1, f["overlap_error_map.png"], plt),
+             fig_checkerboard(ctx, of, f["ortho_checkerboard.png"], plt),
+             fig_curtain(ctx, of, f["ortho_curtain.png"], plt),
+             fig_seam_crops(ctx, m1, f["seam_crops.png"], plt),
+             fig_seam_visibility(ctx, m5, f["seam_visibility.png"], plt, m5_corr)]
+    if model is not None:
+        paths += [fig_photometric_model(ctx, model, out_dir / PHOTO_FIGURES[0], plt),
+                  fig_photometric_seams(ctx, out_dir / PHOTO_FIGURES[1], plt)]
+    return paths

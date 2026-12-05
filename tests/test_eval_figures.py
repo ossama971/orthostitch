@@ -59,3 +59,32 @@ def test_hyphenated_tile_names_evaluate(tmp_path):
     pairs = m["M1"]["per_pair"].values()
     assert pairs and all({"a", "b"} <= set(v) and "-" in v["a"] for v in pairs)
     assert (out / "evaluation" / "figures" / "seam_crops.png").is_file()
+
+
+def test_corrected_run_figures(corrected_photo_hsi_run, tmp_path):
+    import shutil
+    import evaluate
+    from eval_figures import PHOTO_FIGURES
+    run = tmp_path / "run"
+    shutil.copytree(corrected_photo_hsi_run, run)
+    evaluate.run(run)                               # figures included
+    figs = sorted(p.name for p in (run / "evaluation" / "figures").iterdir())
+    assert figs == sorted(FIGURES + PHOTO_FIGURES)
+    for name in PHOTO_FIGURES:
+        img = cv2.imread(str(run / "evaluation" / "figures" / name))
+        assert img is not None and min(img.shape[:2]) > 100
+
+
+def test_seam_picks_ranked(corrected_photo_hsi_run):
+    from eval_figures import photometric_seam_picks
+    ctx = load_run(corrected_photo_hsi_run)
+    picks = photometric_seam_picks(ctx)
+    assert len(picks) == 3                          # 4 seam-sharing pairs in the 2x2 grid
+    steps = [p["step"] for p in picks]
+    assert steps == sorted(steps, reverse=True) and steps[0] > 0
+    lab = ctx.label_post()
+    for p in picks:
+        cx, cy = p["centre"]
+        a, b = p["mask_idx"]
+        win = lab[max(cy - 3, 0):cy + 4, max(cx - 3, 0):cx + 4]
+        assert (win == a).any() and (win == b).any()

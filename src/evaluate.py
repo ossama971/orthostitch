@@ -196,7 +196,7 @@ def run(out_dir, tiles_dir=None, ortho_path=None, landmarks="keep", n_landmarks=
     _write_csv(ev / "metrics.csv", [flatten(metrics)])
     if figures:
         from eval_figures import make_figures
-        make_figures(ctx, of, m1, lms, m2, m5, ev / "figures")
+        make_figures(ctx, of, m1, lms, m2, m5, ev / "figures", m5_corr=m5c, model=model)
     _print_summary(metrics)
     return metrics
 
