@@ -52,3 +52,80 @@ def test_eval_sampling_differs(ctx, samples):
 
 def test_reflectance_scale_read(ctx):
     assert ctx.loader.reflectance_scale == 1.0
+
+
+# --- Task 3: fit, mismatch, cross-validation --------------------------------
+from dataclasses import replace  # noqa: E402
+
+from photometric import cross_validate, fit  # noqa: E402
+
+
+def _fit(ctx, s, **kw):
+    return fit(s, TILE_H, TILE_W, list(ctx.loader.names), ctx.loader.wavelengths, **kw)
+
+
+def _recovery_error(ctx, model):
+    gx, gy = np.meshgrid(np.linspace(0, TILE_W - 1, 9), np.linspace(0, TILE_H - 1, 9))
+    r = np.concatenate([model.log_gain(t, gx, gy) - truth_log_gain(t, gx, gy)
+                        for t in range(len(ctx.loader.names))])
+    return np.abs(r - r.mean(axis=0)).max()
+
+
+def _copy(s):
+    return replace(s, **{k: getattr(s, k).copy() for k in
+                         ("mi", "mj", "ti", "tj", "xi", "yi", "xj", "yj", "cy", "cx")})
+
+
+def test_fit_recovers_truth(ctx, samples):
+    model, info = _fit(ctx, samples)
+    assert _recovery_error(ctx, model) <= 0.02
+    assert info["unlinked_tiles"] == []
+    assert len(info["shape_energy"]) == 2 and info["shape_energy"][0] > 0.5
+
+
+def test_shapes_orthonormal_and_signed(ctx, samples):
+    model, _ = _fit(ctx, samples)
+    np.testing.assert_allclose(model.shapes @ model.shapes.T, np.eye(2), atol=1e-9)
+    assert np.all(model.shapes.sum(axis=1) >= 0)
+
+
+def test_cv_improves_on_corrupted(ctx, samples):
+    cv = cross_validate(samples, TILE_H, TILE_W, list(ctx.loader.names),
+                        ctx.loader.wavelengths, use_field=True)
+    before, after = cv["before"], cv["after"]
+    assert after["robust_sigma"]["all"] < 0.5 * before["robust_sigma"]["all"]
+    assert after["sam_median_deg"] < before["sam_median_deg"]
+    assert before["n_blocks"] == after["n_blocks"] == samples.n
+
+
+def test_fit_without_field_has_zero_field(ctx, samples):
+    model, _ = _fit(ctx, samples, use_field=False)
+    assert np.all(model.field == 0)
+
+
+def test_fit_ignores_nan_and_nonpositive(ctx, samples):
+    s = _copy(samples)
+    s.mi[:50, 0] = np.nan
+    s.mj[50:100, 1] = -0.01
+    model, _ = _fit(ctx, s)
+    for arr in (model.shapes, model.amplitudes, model.field):
+        assert np.all(np.isfinite(arr))
+    assert _recovery_error(ctx, model) <= 0.03
+
+
+def test_unlinked_tile_gets_gauge_mean(ctx, samples):
+    keep = (samples.ti != 3) & (samples.tj != 3)
+    s = replace(samples, **{k: getattr(samples, k)[keep] for k in
+                            ("mi", "mj", "ti", "tj", "xi", "yi", "xj", "yj", "cy", "cx")})
+    model, info = _fit(ctx, s)
+    assert info["unlinked_tiles"] == [ctx.loader.names[3]]
+    for arr in (model.shapes, model.amplitudes, model.field):
+        assert np.all(np.isfinite(arr))
+    np.testing.assert_allclose(model.amplitudes[3], model.amplitudes.mean(axis=0), atol=1e-12)
+
+
+def test_band_without_data_gets_no_correction(ctx, samples):
+    s = _copy(samples)
+    s.mi[:, 5] = 0.0
+    model, _ = _fit(ctx, s)
+    assert np.all(np.abs(model.shapes[:, 5]) < 1e-6)

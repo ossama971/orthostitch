@@ -20,6 +20,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stitcher  # noqa: E402
+from photometric_model import (N_SHAPES, PhotometricModel, monomials,  # noqa: E402
+                               normalize_gauge, sensor_norm)
 
 # --- sampling of overlap blocks ---------------------------------------------
 BLOCK = 8                  # block size, canvas px
@@ -29,6 +31,12 @@ FLOOR = 0.004              # min value of a (block, band) used in log space (x s
 FLAT_KEEP = 0.5            # keep the flattest half of each pair's bright blocks
 MAX_BLOCKS_PER_PAIR = 1500
 EVAL_OFFSET = 4            # evaluation grid offset from the fit grid (px)
+
+# --- fit ----------------------------------------------------------------------
+OUTLIER_FRAC = 0.10        # worst residuals dropped per band in the second round (Goldman)
+CV_CELL = 32               # canvas checkerboard cell of the 2-fold cross-validation (px)
+REGIONS = {"400-450": (400.0, 450.0), "455-550": (455.0, 550.0), "555-900": (555.0, 900.0),
+           "905-1000": (905.0, 1000.0), "all": (0.0, np.inf)}
 
 
 @dataclass
@@ -118,3 +126,185 @@ def sample_overlaps(ctx, offset=0, flat_only=True):
                        e, e, e, e, e, e)
     cat = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     return Samples(**cat)
+
+
+# ----------------------------------------------------------------------------
+# fit (design §3 steps 2-6)
+# ----------------------------------------------------------------------------
+def _log_ratio(samples, floor):
+    """D = log mi - log mj on valid (finite, > floor) entries, 0 elsewhere."""
+    mi, mj = samples.mi, samples.mj
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(mi) & np.isfinite(mj) & (mi > floor) & (mj > floor)
+    D = np.zeros(mi.shape)
+    D[valid] = np.log(mi[valid]) - np.log(mj[valid])
+    return D, valid
+
+
+def _design(samples, h, w, n_tiles, use_field):
+    """Pair design matrix F (+tile i, -tile j, field monomials at i minus at j)
+    and the gauge matrix G (sum of the tile amplitudes)."""
+    cx, cy, rho = sensor_norm(h, w)
+    ncol = n_tiles + (3 if use_field else 0)
+    F = np.zeros((samples.n, ncol))
+    rows = np.arange(samples.n)
+    np.add.at(F, (rows, samples.ti), 1.0)
+    np.add.at(F, (rows, samples.tj), -1.0)
+    if use_field:
+        F[:, n_tiles:] = (monomials((samples.xi - cx) / rho, (samples.yi - cy) / rho)
+                          - monomials((samples.xj - cx) / rho, (samples.yj - cy) / rho))
+    g = np.zeros(ncol)
+    g[:n_tiles] = 1.0
+    return F, np.outer(g, g)
+
+
+def _penalty(A):
+    return 1e3 * (np.trace(A) / A.shape[0] + 1e-12)
+
+
+def _outlier_round(res, W):
+    """Zero the weights of each band's OUTLIER_FRAC largest |residuals|."""
+    W = W.copy()
+    for b in range(W.shape[1]):
+        m = W[:, b] > 0
+        if m.sum() >= 50:
+            q = np.quantile(np.abs(res[m, b]), 1.0 - OUTLIER_FRAC)
+            W[m & (np.abs(res[:, b]) > q), b] = 0.0
+    return W
+
+
+def _stage1(F, G, D, W):
+    """Unconstrained per-band fit: theta ((ncol) x bands)."""
+    theta = np.zeros((F.shape[1], D.shape[1]))
+    for b in range(D.shape[1]):
+        w = W[:, b]
+        A = F.T @ (F * w[:, None])
+        A = A + _penalty(A) * G
+        theta[:, b] = np.linalg.lstsq(A, F.T @ (w * D[:, b]), rcond=None)[0]
+    return theta
+
+
+def _stage3(F, G, D, W, S):
+    """Joint fit with fixed spectral shapes S (K x bands): Gamma (ncol x K)."""
+    ncol, K = F.shape[1], S.shape[0]
+    A = np.zeros((ncol * K, ncol * K))
+    rhs = np.zeros(ncol * K)
+    for b in range(D.shape[1]):
+        w = W[:, b]
+        if not w.any():
+            continue
+        A += np.kron(F.T @ (F * w[:, None]), np.outer(S[:, b], S[:, b]))
+        rhs += np.kron(F.T @ (w * D[:, b]), S[:, b])
+    A += _penalty(A) * np.kron(G, np.eye(K))
+    return np.linalg.lstsq(A, rhs, rcond=None)[0].reshape(ncol, K)
+
+
+def fit(samples, h, w, tiles, wavelengths, use_field=True, rows=None, floor=FLOOR):
+    """Fit the model to the overlap blocks (rows: training mask, None = all).
+
+    Returns (model, info) with info = {"shape_energy": [e1, e2],
+    "unlinked_tiles": [names of tiles without any usable overlap block]}."""
+    T = len(tiles)
+    D, valid = _log_ratio(samples, floor)
+    rows = np.ones(samples.n, bool) if rows is None else np.asarray(rows, bool)
+    W = (valid & rows[:, None]).astype(float)
+    F, G = _design(samples, h, w, T, use_field)
+    # stage 1: per band, two rounds
+    theta = _stage1(F, G, D, W)
+    theta = _stage1(F, G, D, _outlier_round(D - F @ theta, W))
+    # stage 2: shared spectral shapes
+    _, sv, Vt = np.linalg.svd(theta, full_matrices=False)
+    S = Vt[:N_SHAPES].copy()
+    for k in range(S.shape[0]):
+        if S[k].sum() < 0:
+            S[k] = -S[k]
+    energy = sv ** 2 / max(float((sv ** 2).sum()), 1e-300)
+    # stage 3: joint fit with the shapes fixed, two rounds
+    gamma = _stage3(F, G, D, W, S)
+    gamma = _stage3(F, G, D, _outlier_round(D - F @ gamma @ S, W), S)
+    amps = gamma[:T].copy()
+    field = gamma[T:].T.copy() if use_field else np.zeros((S.shape[0], 3))
+    used = W.any(axis=1)
+    linked = np.array([bool(used[(samples.ti == t) | (samples.tj == t)].any()) for t in range(T)])
+    if linked.any() and not linked.all():
+        amps[~linked] = amps[linked].mean(axis=0)
+    cx, cy, rho = sensor_norm(h, w)
+    model = PhotometricModel(tiles=list(tiles), wavelengths=[float(x) for x in wavelengths],
+                             shapes=S, amplitudes=amps, field=field, cx=cx, cy=cy, rho=rho)
+    info = {"shape_energy": [float(e) for e in energy[:N_SHAPES]],
+            "unlinked_tiles": [tiles[t] for t in range(T) if not linked[t]]}
+    return normalize_gauge(model, h, w), info
+
+
+# ----------------------------------------------------------------------------
+# mismatch between overlapping tiles, and cross-validation
+# ----------------------------------------------------------------------------
+def _block_log_gains(samples, model):
+    """(Gi, Gj): each tile's log gain at the block centres, (N, bands)."""
+    Gi = np.zeros(samples.mi.shape)
+    Gj = np.zeros(samples.mj.shape)
+    for t in range(len(model.tiles)):
+        m = samples.ti == t
+        if m.any():
+            Gi[m] = model.log_gain(t, samples.xi[m], samples.yi[m])
+        m = samples.tj == t
+        if m.any():
+            Gj[m] = model.log_gain(t, samples.xj[m], samples.yj[m])
+    return Gi, Gj
+
+
+def _residuals(samples, model, floor):
+    """Log-ratio residuals, validity and both tiles' corrected spectra."""
+    D, valid = _log_ratio(samples, floor)
+    if model is None:
+        return D, valid, samples.mi, samples.mj
+    Gi, Gj = _block_log_gains(samples, model)
+    return D - (Gi - Gj), valid, samples.mi * np.exp(-Gi), samples.mj * np.exp(-Gj)
+
+
+def _sam_deg(a, b):
+    c = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1) + 1e-300)
+    return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+
+def _stats(res, valid, ci, cj, wavelengths):
+    wl = np.asarray(wavelengths, float)
+    sigma = {}
+    for name, (lo, hi) in REGIONS.items():
+        b = (wl >= lo) & (wl <= hi)
+        r = res[:, b][valid[:, b]]
+        sigma[name] = float(1.4826 * np.median(np.abs(r - np.median(r)))) if r.size else None
+    full = valid.all(axis=1)
+    sam = _sam_deg(ci[full], cj[full]) if full.any() else np.zeros(0)
+    return {"robust_sigma": sigma,
+            "sam_median_deg": float(np.median(sam)) if sam.size else None,
+            "sam_p90_deg": float(np.percentile(sam, 90)) if sam.size else None,
+            "n_blocks": int(res.shape[0])}
+
+
+def mismatch(samples, wavelengths, model=None, rows=None, floor=FLOOR):
+    """Photometric disagreement between overlapping tiles (model None: as
+    captured): robust sigma of the log ratio per region, and the spectral
+    angle between the two tiles' spectra at the same spot."""
+    res, valid, ci, cj = _residuals(samples, model, floor)
+    if rows is not None:
+        rows = np.asarray(rows, bool)
+        res, valid, ci, cj = res[rows], valid[rows], ci[rows], cj[rows]
+    return _stats(res, valid, ci, cj, wavelengths)
+
+
+def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR):
+    """2-fold spatial cross-validation of the whole fit: held-out mismatch
+    before and after, pooled over both folds."""
+    fold = ((samples.cy // CV_CELL).astype(int) + (samples.cx // CV_CELL).astype(int)) % 2 == 0
+    res, valid, ci, cj = _residuals(samples, None, floor)
+    res, ci, cj = res.copy(), ci.copy(), cj.copy()
+    for train in (fold, ~fold):
+        test = ~train
+        if not test.any() or not train.any():
+            continue
+        model, _ = fit(samples, h, w, tiles, wavelengths, use_field, rows=train, floor=floor)
+        r, _, a, b = _residuals(samples, model, floor)
+        res[test], ci[test], cj[test] = r[test], a[test], b[test]
+    return {"before": mismatch(samples, wavelengths, None, floor=floor),
+            "after": _stats(res, valid, ci, cj, wavelengths)}
