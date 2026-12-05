@@ -282,7 +282,10 @@ class ImageViewer(QWidget):
 
     DISPLAY_MAX = 6000          # cap display resolution (big mosaics are gigapixel)
 
-    def set_image(self, path):
+    def set_image(self, path, keep_view=False):
+        """Show an image file. keep_view: keep the rotation, zoom and pan when the
+        new image has the size of the one shown (e.g. lossless vs corrected
+        preview), so the same spot can be compared; otherwise fit to the window."""
         # load downscaled for display: result mosaics can be ~100 MP, which both
         # exceeds Qt's image allocation limit and is needless detail for a preview
         reader = QImageReader(str(path))
@@ -297,11 +300,19 @@ class ImageViewer(QWidget):
         img = reader.read()
         self.current_path = Path(path)
         pix = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+        view = None
+        if (keep_view and self._orig is not None and not pix.isNull()
+                and pix.size() == self._orig.size()):
+            v = self.view
+            view = (v.transform(), v.mapToScene(v.viewport().rect().center()))
+        else:
+            self._angle = 0
         self._orig = None if pix.isNull() else pix
-        self._angle = 0
-        self._render()
+        self._render(view)
 
-    def _render(self):
+    def _render(self, view=None):
+        """Draw the (rotated) pixmap; view = (transform, scene centre) to restore,
+        None to fit."""
         if self._orig is None:
             self.view._placeholder(self._placeholder)
             return
@@ -309,7 +320,11 @@ class ImageViewer(QWidget):
                else self._orig.transformed(QTransform().rotate(self._angle),
                                            Qt.TransformationMode.SmoothTransformation))
         self.view.show_pixmap(pix)
-        self.view.fit()
+        if view is None:
+            self.view.fit()
+        else:
+            self.view.setTransform(view[0])
+            self.view.centerOn(view[1])
 
     def rotate(self, deg):
         if self._orig is not None:
@@ -641,18 +656,20 @@ class MainWindow(QWidget):
         self._view_run = (str(out_dir), name)
         self._corrected_preview = photometric.valid_corrected_preview(out_dir, name)
         self.view_corrected_btn.setEnabled(self._corrected_preview is not None)
-        self.show_view("lossless")
+        self.show_view("lossless", keep_view=False)
 
-    def show_view(self, which):
-        """Show the lossless or corrected pseudo-RGB preview (seam map unchanged)."""
+    def show_view(self, which, keep_view=True):
+        """Show the lossless or corrected pseudo-RGB preview (seam map unchanged).
+        keep_view: keep the zoom, pan and rotation, to compare the same spot."""
         if self._view_run is None:
             return
         out_dir, name = self._view_run
         if which == "corrected" and self._corrected_preview is not None:
-            self.rgb_viewer.set_image(self._corrected_preview)
+            self.rgb_viewer.set_image(self._corrected_preview, keep_view=keep_view)
             self.view_corrected_btn.setChecked(True)
         else:
-            self.rgb_viewer.set_image(Path(out_dir) / f"{name}_pano_rgb.png")
+            self.rgb_viewer.set_image(Path(out_dir) / f"{name}_pano_rgb.png",
+                                      keep_view=keep_view)
             self.view_lossless_btn.setChecked(True)
 
     def _open_landmarks(self):

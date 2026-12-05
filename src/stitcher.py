@@ -717,7 +717,9 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
 
     Accepts any modality folder (ENVI BIL, or PNG/JPG/TIFF/NEF image tiles);
     the loader abstracts tile reading and mosaic writing.
-    progress_cb(stage:int, total:int, msg:str) is called at each stage (1..6).
+    progress_cb(stage:int, total:int, msg:str) is called at each stage: 1..6 for
+            the stitch, then one stage per opt-in post-step (total = 6, 7 or 8);
+            the photometric stage also reports each of its steps.
     params: optional {name: value} overrides for the tunable thresholds
             (see TUNABLE_PARAMS); missing keys keep their defaults.
     evaluate / photometric: opt-in post-steps on the finished run folder
@@ -731,6 +733,7 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
 
     clk = {"start": time.time(), "last": time.time()}
     stage_seconds = {}
+    total = 6 + bool(photometric) + bool(evaluate)   # the post-steps are stages too
 
     def step(i, msg):
         now = time.time()
@@ -738,9 +741,16 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
             stage_seconds[str(i - 1)] = round(now - clk["last"], 3)
             print(f"  [stage {i - 1} took {now - clk['last']:.1f}s]")
         clk["last"] = now
-        print(f"[{i}/6] {msg}")
+        print(f"[{i}/{total}] {msg}")
         if progress_cb:
-            progress_cb(i, 6, msg)
+            progress_cb(i, total, msg)
+
+    def post_step(i, msg, sub=None):
+        """Announce post-step stage i (sub: one of its own steps)."""
+        if sub is None:
+            print(f"[{i}/{total}] {msg}")
+        if progress_cb:
+            progress_cb(i, total, msg if sub is None else f"{msg}: {sub}")
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -869,10 +879,15 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
     (out_dir / "placement.json").write_text(json.dumps(report, indent=2))
     print(f"  [stage 6 took {stage_seconds['6']:.1f}s]")
     print(f"done in {now - clk['start']:.1f}s. outputs in {out_dir}")
+    stage = 6
     if photometric:                                  # opt-in; never fails the stitch
+        stage += 1
+        post_step(stage, "photometric correction")
+        t_post = time.time()
         try:
             import photometric as photometric_mod
-            photometric_mod.run(out_dir)
+            photometric_mod.run(out_dir, status=lambda m, s=stage: post_step(
+                s, "photometric correction", m))
         except Exception as e:                       # incl. a failed import of the module
             if type(e).__name__ == "PhotometricRefused":
                 print(f"  photometric correction not written: {e}")
@@ -880,7 +895,10 @@ def stitch(tiles_dir, ortho_path, out_dir, artwork_name, progress_cb=None, param
                 import traceback
                 print("  photometric correction failed (stitch outputs are complete):\n"
                       + traceback.format_exc())
+        print(f"  [photometric correction took {time.time() - t_post:.1f}s]")
     if evaluate:                                     # opt-in; never fails the stitch
+        stage += 1
+        post_step(stage, "evaluation")
         try:
             import evaluate as evaluate_mod
             evaluate_mod.run(out_dir)

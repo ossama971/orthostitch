@@ -173,7 +173,10 @@ python hsi_stitcher/src/photometric.py --run /path/to/output
 ```
 
 In the GUI, tick **Photometric correction** before stitching; after the run the
-**Lossless | Corrected** switch above the pseudo-RGB preview flips between the two.
+**Lossless | Corrected** switch above the pseudo-RGB preview flips between the two,
+keeping the zoom, position and rotation so the same spot can be compared. The
+correction runs as an extra stage after the six of the stitch (`[7/7]`, or `[7/8]`
+with the evaluation as `[8/8]`), and the log and progress bar show each of its steps.
 
 - Outputs: `<name>_pano_photocorr.bil` (+ `.hdr`, whose description starts with
   "PHOTOMETRICALLY CORRECTED (not lossless)") and `<name>_pano_photocorr_rgb.png`

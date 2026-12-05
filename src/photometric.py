@@ -549,19 +549,29 @@ def _deg(v):
     return "n/a" if v is None else f"{v:.2f}°"
 
 
-def run(out_dir, tiles_dir=None, ortho_path=None):
+def run(out_dir, tiles_dir=None, ortho_path=None, status=None):
     """Correct a finished hyperspectral run; returns the stored block.
 
+    Each step is printed as it starts; status(msg), if given, is called with it
+    too (the stitch passes it to the GUI's progress bar).
     Raises PhotometricRefused (nothing written) or eval_context.RunError."""
     t0 = time.time()
+
+    def step(msg):
+        print(f"  {msg} …")
+        if status:
+            status(msg)
+    step("loading the run")
     ctx = load_run(out_dir, tiles_dir, ortho_path)
     if ctx.loader.wavelengths is None:
         raise PhotometricRefused(PHOTO_ONLY)
     h, w = ctx.loader.shape
     tiles, wl = list(ctx.loader.names), ctx.loader.wavelengths
     floor = FLOOR * ctx.loader.reflectance_scale
+    step("sampling tile overlaps")
     samples = sample_overlaps(ctx)
     n_pairs = len(set(zip(samples.ti.tolist(), samples.tj.tolist())))
+    print(f"    {n_pairs} overlapping pairs, {samples.n} blocks")
     if n_pairs < MIN_PAIRS or samples.n < MIN_BLOCKS:
         raise PhotometricRefused(f"too little overlap data ({n_pairs} pairs, {samples.n} blocks)")
     groups = [g for g in tile_groups(samples, len(tiles), floor) if len(g) > 1]
@@ -576,22 +586,26 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
         notes.append(f"camera-frame quadric not observable from these overlaps (conditioning "
                      f"{conditioning:.2g} < {FIELD_MIN_CONDITION}); fitted tile gains and the "
                      "linear camera terms only")
+    step("fitting the gain model")
     model, info = fit(samples, h, w, tiles, wl, use_field=fallback is None, floor=floor)
     if not plausible(model, h, w):
         if fallback is None:
             fallback = NO_QUADRIC
             notes.append("the camera-frame quadric gave implausible gains; fitted tile gains "
                          "and the linear camera terms only")
+            step("fitting again without the camera-frame quadric")
             model, info = fit(samples, h, w, tiles, wl, use_field=False, floor=floor)
         if not plausible(model, h, w):
             lo, hi = gain_range(model, h, w)
             raise PhotometricRefused(f"implausible gains (range {lo:.2f}–{hi:.2f}, allowed "
                                      f"{GAIN_RANGE[0]:.2f}–{GAIN_RANGE[1]:.2f})")
+    step("cross-validating (held-out check)")
     cv = cross_validate(samples, h, w, tiles, wl, use_field=fallback is None, floor=floor)
     if not benefit_ok(cv):
         raise PhotometricRefused("correction would not improve held-out consistency ("
                                  f"{_pct(cv['before']['robust_sigma']['all'])} -> "
                                  f"{_pct(cv['after']['robust_sigma']['all'])})")
+    step("writing the corrected mosaic")
     files = write_corrected(ctx, model)
     warnings = notes + [f"tile {n} has no usable overlap; gain left at the average"
                         for n in info["unlinked_tiles"]]

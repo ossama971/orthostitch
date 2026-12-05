@@ -66,3 +66,37 @@ def test_view_toggle_disabled_when_file_missing(qapp, tmp_path, stitched_photo_h
     win.show_view("corrected")                                       # ignored: nothing to show
     assert win.rgb_viewer.current_path.name == "HSI_pano_rgb.png"
     win.close()
+
+
+# --- the toggle keeps the view, so a zoomed-in spot can be compared (2026-12-06) --
+def _view_state(viewer):
+    """(zoom x, zoom y, scene centre x, y, rotation) of what the viewer shows."""
+    v = viewer.view
+    t = v.transform()
+    c = v.mapToScene(v.viewport().rect().center())
+    return [t.m11(), t.m12(), t.m21(), t.m22(), c.x(), c.y(), viewer._angle]
+
+
+def test_view_toggle_keeps_zoom_pan_and_rotation(qapp, corrected_photo_hsi_run):
+    win = gui.MainWindow()
+    win.show()
+    win._refresh_views(str(corrected_photo_hsi_run), "HSI")
+    viewer = win.rgb_viewer
+    fitted = _view_state(viewer)
+    viewer.rotate(90)
+    viewer.view.zoom(2.5)
+    viewer.view.centerOn(140.0, 610.0)                      # off-centre spot
+    qapp.processEvents()
+    before = _view_state(viewer)
+    win.view_corrected_btn.click()
+    qapp.processEvents()
+    assert viewer.current_path.name == "HSI_pano_photocorr_rgb.png"
+    assert _view_state(viewer) == pytest.approx(before, abs=1.0)
+    win.view_lossless_btn.click()
+    qapp.processEvents()
+    assert viewer.current_path.name == "HSI_pano_rgb.png"
+    assert _view_state(viewer) == pytest.approx(before, abs=1.0)
+    win._refresh_views(str(corrected_photo_hsi_run), "HSI")  # a new run starts fitted
+    qapp.processEvents()
+    assert _view_state(viewer) == pytest.approx(fitted, abs=1.0)
+    win.close()

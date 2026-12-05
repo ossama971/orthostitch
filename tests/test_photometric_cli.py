@@ -285,3 +285,26 @@ def test_stale_cleanup_failure_does_not_fail_stitch(tmp_path, monkeypatch, capsy
     out, report = _stitch(tmp_path)
     assert report["artwork"] == "HSI" and all((out / f).is_file() for f in LOSSLESS)
     assert "could not remove a stale corrected mosaic" in capsys.readouterr().out
+
+
+# --- progress after stage 6 (2026-12-06) ------------------------------------------
+def test_stitch_reports_correction_and_evaluation_as_stages(tmp_path, capsys):
+    """The correction and the evaluation are numbered stages after the six of
+    the stitch, and the correction reports its steps while it runs."""
+    import stitcher
+    tiles, ortho = write_hsi_fixture(tmp_path, photometric=PHOTO_TRUTH)
+    calls = []
+    stitcher.stitch(str(tiles), str(ortho), str(tmp_path / "out"), "HSI",
+                    progress_cb=lambda i, t, m: calls.append((i, t, m)),
+                    params=SYNTH_PARAMS, evaluate=True, photometric=True)
+    assert {t for _, t, _ in calls} == {8}
+    assert [i for i, _, _ in calls] == sorted(i for i, _, _ in calls)
+    photo = [m for i, _, m in calls if i == 7]
+    assert len(photo) >= 5 and all(m.startswith("photometric correction") for m in photo)
+    for step in ("sampling", "fitting", "cross-validating", "writing"):
+        assert any(step in m for m in photo), step
+    assert [m for i, _, m in calls if i == 8] == ["evaluation"]
+    out = capsys.readouterr().out
+    assert "[7/8] photometric correction" in out and "[8/8] evaluation" in out
+    assert out.index("sampling tile overlaps") < out.index("held-out mismatch")
+    assert out.index("writing the corrected mosaic") < out.index("wrote HSI_pano_photocorr")
