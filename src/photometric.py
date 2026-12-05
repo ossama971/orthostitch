@@ -15,10 +15,13 @@ import itertools
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
+import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import envi_io  # noqa: E402
 import stitcher  # noqa: E402
 from photometric_model import (N_SHAPES, PhotometricModel, monomials,  # noqa: E402
                                normalize_gauge, sensor_norm)
@@ -31,6 +34,13 @@ FLOOR = 0.004              # min value of a (block, band) used in log space (x s
 FLAT_KEEP = 0.5            # keep the flattest half of each pair's bright blocks
 MAX_BLOCKS_PER_PAIR = 1500
 EVAL_OFFSET = 4            # evaluation grid offset from the fit grid (px)
+
+# --- outputs ------------------------------------------------------------------
+SUFFIX = "_photocorr"
+CHUNK = 1_000_000          # mosaic pixels corrected per batch (bounds memory)
+DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame quadric + '
+               'tile gain, 2 spectral shapes (photometric v1). Parameters: placement.json '
+               '"photometric" block. Lossless mosaic: {name}_pano.bil')
 
 # --- fit ----------------------------------------------------------------------
 OUTLIER_FRAC = 0.10        # worst residuals dropped per band in the second round (Goldman)
@@ -308,3 +318,46 @@ def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR):
         res[test], ci[test], cj[test] = r[test], a[test], b[test]
     return {"before": mismatch(samples, wavelengths, None, floor=floor),
             "after": _stats(res, valid, ci, cj, wavelengths)}
+
+
+# ----------------------------------------------------------------------------
+# apply (design §4)
+# ----------------------------------------------------------------------------
+def correct_pixels(model, values, t, x, y):
+    """Corrected spectra (n, bands) float32 of tile t's pixels at sensor px
+    (x, y): captured * exp(-log G), computed in float64."""
+    return (np.asarray(values, np.float64) * np.exp(-model.log_gain(t, x, y))).astype(np.float32)
+
+
+def corrected_paths(out_dir, name):
+    out_dir = Path(out_dir)
+    mosaic = out_dir / f"{name}_pano{SUFFIX}.bil"
+    return {"mosaic": mosaic, "header": Path(str(mosaic) + ".hdr"),
+            "preview": out_dir / f"{name}_pano{SUFFIX}_rgb.png"}
+
+
+def write_corrected(ctx, model):
+    """Write the corrected mosaic and its preview next to the lossless ones.
+
+    Every owned canvas pixel is its lossless value corrected with the gain at
+    its (rounded) source pixel; holes stay 0. The preview shares the lossless
+    preview's stretch so the two compare directly. Returns the file names."""
+    pano = ctx.pano()                                  # pre-rotation view
+    out = np.zeros(pano.shape, np.float32)
+    for t, (by0, by1, bx0, bx1, ix, iy) in enumerate(ctx.tile_maps):
+        sy, sx = np.nonzero(ctx.label[by0:by1, bx0:bx1] == t)
+        for s in range(0, sy.size, CHUNK):
+            cy, cx = sy[s:s + CHUNK], sx[s:s + CHUNK]
+            vals = np.asarray(pano[cy + by0, :, cx + bx0])
+            out[cy + by0, :, cx + bx0] = correct_pixels(model, vals, t, ix[cy, cx], iy[cy, cx])
+    paths = corrected_paths(ctx.out_dir, ctx.name)
+    hdr = envi_io.read_hdr(str(ctx.pano_path) + ".hdr")
+    envi_io.write_bil(paths["mosaic"], np.rot90(out, ctx.rot_k, axes=(0, 2)), hdr,
+                      DESCRIPTION.format(name=ctx.name))
+    bands = ctx.loader.rgb_bands
+    # NaN pixels (kept as NaN in the mosaic) are shown black, not cast to an undefined byte
+    rgb = stitcher.pseudo_rgb(np.nan_to_num(out, nan=0.0), bands,
+                              stitcher.pseudo_rgb_limits(pano, bands))
+    rgb = np.ascontiguousarray(np.rot90(rgb, ctx.rot_k, axes=(0, 1)))
+    cv2.imwrite(str(paths["preview"]), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    return {"mosaic": paths["mosaic"].name, "preview": paths["preview"].name}

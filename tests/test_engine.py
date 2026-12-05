@@ -41,3 +41,29 @@ def test_pseudo_rgb_on_uint8():
     pano = np.random.default_rng(1).integers(1, 255, (10, 3, 12), np.uint8)
     rgb = stitcher.pseudo_rgb(pano, (0, 1, 2))
     assert rgb.shape == (10, 12, 3) and rgb.dtype == np.uint8
+
+
+def _pseudo_rgb_before_photometric(pano, b_rgb):
+    """Verbatim copy of stitcher.pseudo_rgb as it was before the optional
+    stretch limits were added: the default preview must not change."""
+    chans = []
+    for b in b_rgb:
+        band = pano[:, b, :].astype(np.float32)
+        lo, hi = np.percentile(band[band > 0], (1, 99)) if (band > 0).any() else (0, 1)
+        chans.append(np.clip((band - lo) / (hi - lo + 1e-12), 0, 1))
+    return (np.stack(chans, axis=-1) * 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.uint8])
+def test_pseudo_rgb_unchanged(dtype):
+    rng = np.random.default_rng(3)
+    pano = (rng.random((40, 5, 50)) * 1.7).astype(np.float32)
+    pano[:5] = 0                                   # holes
+    pano[:, 4] = 0                                 # an empty band -> (0, 1) limits
+    if dtype is np.uint8:
+        pano = (pano * 100).astype(np.uint8)
+    b = (0, 2, 4)
+    want = _pseudo_rgb_before_photometric(pano, b)
+    np.testing.assert_array_equal(stitcher.pseudo_rgb(pano, b), want)
+    np.testing.assert_array_equal(stitcher.pseudo_rgb(pano, b, stitcher.pseudo_rgb_limits(pano, b)),
+                                  want)

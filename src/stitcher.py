@@ -564,11 +564,25 @@ def lossless_check(pano, cube_fn, label, tile_maps, n=1000):
     print(f"  OK: {n} sampled pixels bit-identical to source")
 
 
-def pseudo_rgb(pano, b_rgb):
-    chans = []
-    for b in b_rgb:                                   # three pseudo-RGB bands
+def pseudo_rgb_limits(pano, b_rgb):
+    """Per-channel (lo, hi) stretch limits of the pseudo-RGB preview: the 1st
+    and 99th percentiles of the band's positive values, else (0, 1)."""
+    limits = []
+    for b in b_rgb:
         band = pano[:, b, :].astype(np.float32)       # float for percentile math
-        lo, hi = np.percentile(band[band > 0], (1, 99)) if (band > 0).any() else (0, 1)
+        limits.append(tuple(np.percentile(band[band > 0], (1, 99)))
+                      if (band > 0).any() else (0, 1))
+    return limits
+
+
+def pseudo_rgb(pano, b_rgb, limits=None):
+    """Contrast-stretched pseudo-RGB of three bands. `limits` (from
+    pseudo_rgb_limits) lets a second mosaic share this one's stretch."""
+    if limits is None:
+        limits = pseudo_rgb_limits(pano, b_rgb)
+    chans = []
+    for b, (lo, hi) in zip(b_rgb, limits):            # three pseudo-RGB bands
+        band = pano[:, b, :].astype(np.float32)
         chans.append(np.clip((band - lo) / (hi - lo + 1e-12), 0, 1))
     return (np.stack(chans, axis=-1) * 255).astype(np.uint8)
 
