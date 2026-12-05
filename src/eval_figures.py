@@ -279,7 +279,7 @@ def fig_photometric_model(ctx, model, path, plt, wavelengths=(450.0, 650.0)):
     """Spectral shapes; the shared camera-frame gain over the sensor at two
     wavelengths; each tile's gain at its sensor centre on the mosaic layout."""
     import stitcher
-    fig, axes = plt.subplots(1, 4, figsize=(17, 3.8))
+    fig, axes = plt.subplots(1, 4, figsize=(19, 4.2), layout="constrained")
     wl = np.asarray(model.wavelengths, float)
     for k, s in enumerate(model.shapes):
         axes[0].plot(wl, s, "-", label=f"shape {k + 1}")
