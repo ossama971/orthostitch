@@ -47,7 +47,9 @@ DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame qu
                '"photometric" block. Lossless mosaic: {name}_pano.bil')
 
 # --- guards (Hugin-style plausibility, design §3 step 7) ------------------------
-GAIN_RANGE = (0.5, 2.0)    # allowed G at every tile, sensor position and band
+# allowed G at every tile, sensor position and band. Measured blue-band gains of
+# dark tiles reach ~0.42 (Pedro José, 400 nm), so the range is 1/3-3x (user, 2026-12-05)
+GAIN_RANGE = (1.0 / 3.0, 3.0)
 MIN_PAIRS = 2
 MIN_BLOCKS = 200
 
@@ -422,6 +424,14 @@ def valid_corrected_preview(out_dir, name):
     return paths["preview"]
 
 
+def _constants():
+    """The sampling, fit and guard constants this correction was made with."""
+    names = ("BLOCK", "MARGIN", "BRIGHT", "FLOOR", "FLAT_KEEP", "MAX_BLOCKS_PER_PAIR",
+             "OUTLIER_FRAC", "CV_CELL", "N_SHAPES", "GAIN_RANGE", "MIN_PAIRS", "MIN_BLOCKS")
+    g = globals()
+    return {n: list(g[n]) if isinstance(g[n], tuple) else g[n] for n in names}
+
+
 def _write_block(out_dir, block):
     """Store the block in placement.json by atomic replace."""
     pj = Path(out_dir) / "placement.json"
@@ -463,7 +473,7 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
         if not plausible(model, h, w):
             lo, hi = gain_range(model, h, w)
             raise PhotometricRefused(f"implausible gains (range {lo:.2f}–{hi:.2f}, allowed "
-                                     f"{GAIN_RANGE[0]}–{GAIN_RANGE[1]})")
+                                     f"{GAIN_RANGE[0]:.2f}–{GAIN_RANGE[1]:.2f})")
     cv = cross_validate(samples, h, w, tiles, wl, use_field=fallback is None, floor=floor)
     if not benefit_ok(cv):
         raise PhotometricRefused("correction would not improve held-out consistency ("
@@ -479,7 +489,7 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
                              "shape_energy": info["shape_energy"],
                              "seconds": round(time.time() - t0, 3)},
              "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
-             "orthostitch_version": stitcher._version()}
+             "orthostitch_version": stitcher._version(), "constants": _constants()}
     _write_block(ctx.out_dir, block)
     b, a = cv["before"], cv["after"]
     print(f"  photometric correction: held-out mismatch {_pct(b['robust_sigma']['all'])} -> "

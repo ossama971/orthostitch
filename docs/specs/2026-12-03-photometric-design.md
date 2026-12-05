@@ -283,7 +283,7 @@ to the painting stays in the data: it isn't a seam, and overlaps cannot see it.
 7. **Guards** (Hugin-style plausibility, with fallback):
    - **Data.** At least 2 pairs and 200 blocks. A tile with no sampled pair gets
      amplitude 0 (the gauge mean) and is named in a warning.
-   - **Plausibility.** G must lie in [0.5, 2.0] at every tile, sensor corner and
+   - **Plausibility.** G must lie in [1/3, 3] at every tile, sensor corner and
      band. If it doesn't, refit without the camera-frame field (gain per tile
      with two shapes). If it still doesn't, refuse.
    - **Benefit.** The held-out "all bands" mismatch after must be lower than
@@ -318,7 +318,8 @@ to the painting stays in the data: it isn't a seam, and overlaps cannot see it.
      `camera_field`;
    - `gauge`: `"geometric mean of G over tiles and sensor = 1 per band"`;
    - `files`, `fallback_used`, `warnings`, `diagnostics` (step 6 of §3), `date`,
-     `orthostitch_version`.
+     `orthostitch_version`;
+   - `constants`: the sampling, fit and guard constants the correction was made with.
 
    The step also prints a short summary to the log (and so to the GUI's progress
    panel): held-out mismatch before → after, inter-tile spectral angle before →
@@ -451,6 +452,12 @@ switches the photometric tests to a 3×2 grid of crops.
   (see Non-goals for why).
 - **Acquisition fact:** the white reference was taken once per session, which
   explains the shared camera-frame pattern.
+- **Plausibility guard widened to 1/3–3× (2026-12-05).** On real data the
+  original 0.5–2× guard rejected the camera-frame model on Pedro José: its
+  darkest tile reaches G = 0.42 at 400 nm, at a sensor edge covered by overlaps
+  (the per-band recon already put that tile at 0.58 in the blue). With the
+  field, held-out mismatch is 8.2 % vs 11.5 % without it, so the cross-validated
+  benefit check is the main safety net and the range only stops wild fits.
 - From the request:
   - off by default, bit-identical when off;
   - corrected output clearly labelled, parameters stored;
@@ -474,7 +481,8 @@ switches the photometric tests to a 3×2 grid of crops.
   - field degree 2;
   - sampling constants from the recon (8 px blocks, 6 px margin, flattest half,
     1,500 blocks per pair, FLOOR 0.004);
-  - guard range [0.5, 2.0].
+  - guard range [1/3, 3] (widened from [0.5, 2.0] by the user on 2026-12-05; see
+    Decisions).
 - **The cross-validated benefit guard refuses to write a correction that
   doesn't help.** It doesn't write one anyway with a warning.
 - **Parameters live in `placement.json`**, as the request suggested, written

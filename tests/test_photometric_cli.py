@@ -11,7 +11,8 @@ from tests.conftest import TILE_H, TILE_W
 
 BLOCK_KEYS = {"model", "version", "run_fingerprint", "formula", "gauge", "tiles", "wavelengths",
               "spectral_shapes", "tile_amplitudes", "camera_field", "normalisation", "files",
-              "fallback_used", "warnings", "diagnostics", "date", "orthostitch_version"}
+              "fallback_used", "warnings", "diagnostics", "date", "orthostitch_version",
+              "constants"}
 DIAG_KEYS = {"cv", "n_pairs", "n_blocks", "shape_energy", "seconds"}
 
 
@@ -41,6 +42,9 @@ def test_cli_corrects_run(tmp_path, stitched_photo_hsi_run, capsys):
     assert block["files"] == {"mosaic": "HSI_pano_photocorr.bil",
                               "preview": "HSI_pano_photocorr_rgb.png"}
     assert photometric.valid_corrected_preview(run, "HSI") == run / "HSI_pano_photocorr_rgb.png"
+    c = block["constants"]
+    assert c["GAIN_RANGE"] == pytest.approx([1 / 3, 3.0]) and c["N_SHAPES"] == 2
+    assert c["BLOCK"] == 8 and c["FLOOR"] == 0.004 and c["MIN_BLOCKS"] == 200
     out = capsys.readouterr().out
     assert "held-out mismatch" in out and "inter-tile spectral angle" in out
 
@@ -123,6 +127,22 @@ def test_plausible_uses_gain_range(stitched_photo_hsi_run):
     assert photometric.plausible(m, TILE_H, TILE_W)
     m.amplitudes[0] += 3.0                       # a tile ~20x brighter than possible
     assert not photometric.plausible(m, TILE_H, TILE_W)
+
+
+def test_plausible_accepts_real_blue_range():
+    """Measured blue-band gains of a dark tile reach ~0.42 (Pedro José, 400 nm):
+    plausible. A third of the light or less, or 3x more, is not."""
+    from photometric_model import sensor_norm
+
+    def model(a):
+        cx, cy, rho = sensor_norm(TILE_H, TILE_W)
+        return PhotometricModel(tiles=["a", "b"], wavelengths=[400.0], shapes=np.array([[1.0], [0.0]]),
+                                amplitudes=np.array([[a, 0.0], [0.0, 0.0]]),
+                                field=np.zeros((2, 3)), cx=cx, cy=cy, rho=rho)
+    assert photometric.plausible(model(np.log(0.42)), TILE_H, TILE_W)
+    assert photometric.plausible(model(np.log(2.8)), TILE_H, TILE_W)
+    assert not photometric.plausible(model(np.log(0.30)), TILE_H, TILE_W)
+    assert not photometric.plausible(model(np.log(3.2)), TILE_H, TILE_W)
 
 
 def test_rerun_is_idempotent(tmp_path, stitched_photo_hsi_run):

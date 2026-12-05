@@ -180,7 +180,7 @@ In the GUI, tick **Photometric correction** before stitching; after the run the
   `"photometric"` block of `placement.json`, so the correction is reproducible and
   can be undone (to float precision).
 - The correction is refused, and nothing is written, when the overlaps are too
-  small, the fitted gains are implausible (outside 0.5–2×), or it would not improve
+  small, the fitted gains are implausible (outside 1/3–3×), or it would not improve
   held-out consistency between tiles. A refusal never fails the stitch.
 - Re-stitching a folder removes a previous corrected mosaic of the same name.
 - Hyperspectral (ENVI) runs only for now; photographic modalities are not supported.

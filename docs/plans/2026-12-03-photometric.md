@@ -37,7 +37,7 @@
   - `BLOCK = 8`, `MARGIN = 6`, `BRIGHT = 0.01`, `FLOOR = 0.004` (both × reflectance scale factor);
   - `FLAT_KEEP = 0.5`, `MAX_BLOCKS_PER_PAIR = 1500`, `OUTLIER_FRAC = 0.10`;
   - `CV_CELL = 32`, `EVAL_OFFSET = 4`;
-  - `N_SHAPES = 2`, `GAIN_RANGE = (0.5, 2.0)`, `MIN_PAIRS = 2`, `MIN_BLOCKS = 200`;
+  - `N_SHAPES = 2`, `GAIN_RANGE = (1/3, 3.0)` (widened from (0.5, 2.0) by the user, 2026-12-05), `MIN_PAIRS = 2`, `MIN_BLOCKS = 200`;
   - regions `400-450, 455-550, 555-900, 905-1000` nm plus `all`.
 - **Reproducibility:** all randomness is seeded; per-pair block subsampling uses `np.random.default_rng(1000 * i + j)`.
 - **Modules:** new modules live flat in `src/`, import siblings by flat name, and are added to `hiddenimports` in `orthostitch.spec` in the same task. `tests/test_build_spec.py` fails otherwise.
@@ -295,7 +295,7 @@ def main(argv=None) -> int                                   # --run, --tiles, -
 - **`run`** follows §3 step 7 and §4. It passes `floor = FLOOR × ctx.loader.reflectance_scale` to `fit`, `cross_validate` and `mismatch`.
   1. Load the run. Refuse photo runs (exact message in Global Constraints).
   2. Sample the overlaps. Refuse below `MIN_PAIRS` distinct pairs or `MIN_BLOCKS` blocks, with message `too little overlap data (<n> pairs, <m> blocks)`.
-  3. Fit with the camera field. If not `plausible`, refit without it (`fallback_used = "no_camera_field"`). If that's still not plausible, refuse with `implausible gains (range <lo>–<hi>, allowed 0.5–2.0)`.
+  3. Fit with the camera field. If not `plausible`, refit without it (`fallback_used = "no_camera_field"`). If that's still not plausible, refuse with `implausible gains (range <lo>–<hi>, allowed 0.33–3.00)`.
   4. Run `cross_validate`. If `not benefit_ok`, refuse with `correction would not improve held-out consistency (<before>% -> <after>%)`.
   5. Call `write_corrected`.
   6. Build the block and write it into `placement.json` by atomic replace (`placement.json.tmp` + `os.replace`).
