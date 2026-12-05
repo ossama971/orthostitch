@@ -64,11 +64,22 @@ def _fit(ctx, s, **kw):
     return fit(s, TILE_H, TILE_W, list(ctx.loader.names), ctx.loader.wavelengths, **kw)
 
 
-def _recovery_error(ctx, model):
+def _recovery_error(ctx, model, s):
+    """Largest error of the fitted log gain, up to what overlaps cannot see: a
+    per-band constant and a per-band brightness ramp across the canvas (the
+    fixture's tiles are pure translations; their offsets come from s)."""
     gx, gy = np.meshgrid(np.linspace(0, TILE_W - 1, 9), np.linspace(0, TILE_H - 1, 9))
-    r = np.concatenate([model.log_gain(t, gx, gy) - truth_log_gain(t, gx, gy)
-                        for t in range(len(ctx.loader.names))])
-    return np.abs(r - r.mean(axis=0)).max()
+    r, X, Y = [], [], []
+    for t in range(len(ctx.loader.names)):
+        i, j = s.ti == t, s.tj == t
+        ox = np.median(np.r_[s.cx[i] - s.xi[i], s.cx[j] - s.xj[j]])
+        oy = np.median(np.r_[s.cy[i] - s.yi[i], s.cy[j] - s.yj[j]])
+        r.append(model.log_gain(t, gx, gy) - truth_log_gain(t, gx, gy))
+        X.append(gx.ravel() + ox)
+        Y.append(gy.ravel() + oy)
+    r = np.concatenate(r)
+    A = np.c_[np.ones(r.shape[0]), np.concatenate(X), np.concatenate(Y)]
+    return np.abs(r - A @ np.linalg.lstsq(A, r, rcond=None)[0]).max()
 
 
 def _copy(s):
@@ -78,7 +89,7 @@ def _copy(s):
 
 def test_fit_recovers_truth(ctx, samples):
     model, info = _fit(ctx, samples)
-    assert _recovery_error(ctx, model) <= 0.02
+    assert _recovery_error(ctx, model, samples) <= 0.02
     assert info["unlinked_tiles"] == []
     assert len(info["shape_energy"]) == 2 and info["shape_energy"][0] > 0.5
 
@@ -98,9 +109,11 @@ def test_cv_improves_on_corrupted(ctx, samples):
     assert before["n_blocks"] == after["n_blocks"] == samples.n
 
 
-def test_fit_without_field_has_zero_field(ctx, samples):
+def test_fit_without_quadric_has_zero_quadric(ctx, samples):
+    """Without the quadric the linear camera terms stay: they carry the tilt."""
     model, _ = _fit(ctx, samples, use_field=False)
-    assert np.all(model.field == 0)
+    assert np.all(model.field[:, 2:] == 0)
+    assert np.abs(model.field[:, :2]).max() > 0
 
 
 def test_fit_ignores_nan_and_nonpositive(ctx, samples):
@@ -110,7 +123,7 @@ def test_fit_ignores_nan_and_nonpositive(ctx, samples):
     model, _ = _fit(ctx, s)
     for arr in (model.shapes, model.amplitudes, model.field):
         assert np.all(np.isfinite(arr))
-    assert _recovery_error(ctx, model) <= 0.03
+    assert _recovery_error(ctx, model, samples) <= 0.03
 
 
 def test_unlinked_tile_gets_gauge_mean(ctx, samples):
@@ -165,3 +178,81 @@ def test_field_conditioning_flags_single_row_scan():
 
 def test_field_conditioning_of_fixture_is_fine(ctx, samples):
     assert field_conditioning(samples, TILE_H, TILE_W, 4) > photometric.FIELD_MIN_CONDITION
+
+
+# --- tilt gauge: no brightness ramp across the mosaic (2026-12-06) ------------
+# Overlaps cannot tell a camera pattern that is brighter on one side of the sensor
+# from tile gains that rise steadily across the mosaic (Goldman 2010 §5.2). Putting
+# all of it in the tile gains made one end of every real mosaic too bright.
+from photometric import mismatch  # noqa: E402
+
+GRID3 = [(x, y) for y in (0, 350, 700) for x in (0, 350, 700)]
+SHAPE = np.array([1.3, 1.2, 1.0, 0.8])
+WL4 = [450.0, 550.0, 650.0, 850.0]
+RHO512 = float(np.hypot(256, 256))
+
+
+def _seen_through(s, log_gain):
+    """s with the block spectra of a random scene seen through log_gain(t, x, y)."""
+    scene = np.random.default_rng(7).uniform(0.1, 0.5, (s.n, SHAPE.size))
+    return replace(s, mi=scene * np.exp(log_gain(s.ti, s.xi, s.yi)),
+                   mj=scene * np.exp(log_gain(s.tj, s.xj, s.yj)))
+
+
+def _camera_linear(t, x, y):
+    """A camera-frame pattern brighter on one side of the sensor, no tile gains."""
+    u, v = (np.asarray(x, float) - 255.5) / RHO512, (np.asarray(y, float) - 255.5) / RHO512
+    return np.outer(0.3 * u - 0.2 * v, SHAPE)
+
+
+def _tile_mean_log_gain(model, n_tiles):
+    gx, gy = np.meshgrid(np.linspace(0, 511, 9), np.linspace(0, 511, 9))
+    return np.array([model.log_gain(t, gx, gy).mean(axis=0) for t in range(n_tiles)])
+
+
+def _trend_per_1000px(values, offsets):
+    """Least-squares slope (per 1000 canvas px, x and y) of per-tile values."""
+    xy = np.asarray(offsets, float)
+    A = np.c_[np.ones(len(xy)), xy / 1000.0]
+    return np.linalg.lstsq(A, values, rcond=None)[0][1:]
+
+
+def test_one_sided_camera_pattern_is_not_turned_into_a_mosaic_ramp():
+    s = _seen_through(_layout_samples(GRID3), _camera_linear)
+    model, _ = fit(s, 512, 512, [f"t{i}" for i in range(9)], WL4)
+    gx, gy = np.meshgrid(np.linspace(0, 511, 9), np.linspace(0, 511, 9))
+    r = np.stack([model.log_gain(t, gx, gy) - _camera_linear(t, gx.ravel(), gy.ravel())
+                  for t in range(9)])
+    assert np.abs(r - r.mean(axis=(0, 1))).max() < 0.01
+
+
+def test_tile_gains_have_no_trend_across_the_mosaic():
+    xy = np.asarray(GRID3, float)
+    bump = np.zeros(9)
+    bump[4] = 0.1                                         # centre tile genuinely brighter
+    a = 0.5e-3 * xy[:, 0] - 0.3e-3 * xy[:, 1] + bump      # plus a steady ramp
+
+    def tile_trend(t, x, y):
+        return np.outer(a[np.asarray(t)], SHAPE)
+    s = _seen_through(_layout_samples(GRID3), tile_trend)
+    model, _ = fit(s, 512, 512, [f"t{i}" for i in range(9)], WL4)
+    m = _tile_mean_log_gain(model, 9)
+    assert np.abs(_trend_per_1000px(m, GRID3)).max() < 1e-3
+    np.testing.assert_allclose(m[4] - np.delete(m, 4, axis=0).mean(axis=0), 0.1 * SHAPE,
+                               atol=1e-3)
+    assert mismatch(s, WL4, model)["robust_sigma"]["all"] < 1e-6   # overlaps still agree
+
+
+def test_single_row_keeps_cross_row_linear_term_at_zero():
+    """A row of tiles cannot see a linear pattern across the row: it stays ~0
+    instead of being blown up by the few px of vertical jitter (unpinned it
+    reaches ~-5.8 here). Not exactly 0: the row itself is tilted by ~0.6 deg."""
+    row = [(0, 0), (350, 4), (700, -3)]
+    a = 0.5e-3 * np.array([0.0, 350.0, 700.0]) + np.array([0.0, 0.03, -0.02])
+    s = _seen_through(_layout_samples(row), lambda t, x, y: np.outer(a[np.asarray(t)], SHAPE))
+    model, _ = fit(s, 512, 512, ["t0", "t1", "t2"], WL4, use_field=False)
+    assert np.all(np.isfinite(model.field))
+    assert np.abs(model.field[:, 1]).max() < 0.01                  # v term
+    m = _tile_mean_log_gain(model, 3)
+    along = np.polyfit([0.0, 0.35, 0.70], m, 1)[0]                 # per 1000 px along the row
+    assert np.abs(along).max() < 1e-3                               # no trend along the row

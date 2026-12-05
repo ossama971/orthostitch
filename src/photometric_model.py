@@ -2,7 +2,7 @@
 
 For tile t, sensor pixel (x, y) and band b:
 
-    log G_t(u, v, b) = sum_k (a[t, k] + c[k, 0] u^2 + c[k, 1] u v + c[k, 2] v^2) * s[k, b]
+    log G_t(u, v, b) = sum_k (a[t, k] + c[k] . [u, v, u^2, u v, v^2]) * s[k, b]
 
 with u = (x - cx) / rho, v = (y - cy) / rho, (cx, cy) the tile centre and rho
 the half-diagonal (Hugin's normalisation). Captured value = true value * G,
@@ -10,11 +10,15 @@ so the corrected value is captured * exp(-log G).
 
   s[k]     shared spectral shapes (2 x n_bands)
   a[t, k]  per-tile amplitude of each shape
-  c[k]     shared camera-frame quadric of each shape (the pattern a white
-           reference taken once under fixed lamps imprints on every snapshot)
+  c[k]     shared camera-frame pattern of each shape, linear + quadric (the
+           pattern a white reference taken once under fixed lamps imprints on
+           every snapshot)
 
 Overlaps fix only ratios between tiles; `normalize_gauge` sets the level so the
 geometric mean of G over all tiles and all sensor pixels is 1 in every band.
+They cannot separate the linear terms from tile gains that rise steadily across
+the mosaic either; the fit settles that by keeping the tile gains free of any
+such trend (photometric.py, tilt gauge).
 """
 
 from dataclasses import dataclass
@@ -22,7 +26,8 @@ from dataclasses import dataclass
 import numpy as np
 
 N_SHAPES = 2
-MONOMIALS = ("u^2", "u*v", "v^2")
+MONOMIALS = ("u", "v", "u^2", "u*v", "v^2")
+N_LINEAR = 2               # the first N_LINEAR monomials are the linear terms
 
 
 def sensor_norm(h, w):
@@ -31,10 +36,10 @@ def sensor_norm(h, w):
 
 
 def monomials(u, v):
-    """(n, 3) camera-field monomials u^2, u*v, v^2."""
+    """(n, 5) camera-field monomials u, v, u^2, u*v, v^2."""
     u = np.asarray(u, float).ravel()
     v = np.asarray(v, float).ravel()
-    return np.stack([u * u, u * v, v * v], axis=1)
+    return np.stack([u, v, u * u, u * v, v * v], axis=1)
 
 
 @dataclass
@@ -43,10 +48,16 @@ class PhotometricModel:
     wavelengths: list
     shapes: np.ndarray       # (K, n_bands)
     amplitudes: np.ndarray   # (n_tiles, K)
-    field: np.ndarray        # (K, 3); zeros when fitted without the camera field
+    field: np.ndarray        # (K, 5) as MONOMIALS; (K, 3) = quadric only, read as (K, 5)
     cx: float
     cy: float
     rho: float
+
+    def __post_init__(self):
+        f = np.asarray(self.field, float)
+        if f.shape[1] == len(MONOMIALS) - N_LINEAR:      # written before 2026-12-06
+            f = np.hstack([np.zeros((f.shape[0], N_LINEAR)), f])
+        self.field = f
 
     def coefficients(self, t, x, y):
         """(n, K) per-shape coefficients a[t] + field . monomials at sensor px."""
@@ -92,7 +103,8 @@ def _mean_monomials(model, h, w):
     """Mean of the monomials over all h x w sensor pixel centres (separable)."""
     u = (np.arange(w, dtype=float) - model.cx) / model.rho
     v = (np.arange(h, dtype=float) - model.cy) / model.rho
-    return np.array([np.mean(u * u), np.mean(u) * np.mean(v), np.mean(v * v)])
+    return np.array([np.mean(u), np.mean(v), np.mean(u * u), np.mean(u) * np.mean(v),
+                     np.mean(v * v)])
 
 
 def normalize_gauge(model, h, w):

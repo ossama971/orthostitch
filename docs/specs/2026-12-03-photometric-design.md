@@ -222,7 +222,7 @@ For tile *t*, sensor pixel (*x*, *y*) and band *b* with wavelength λ_b:
   - ρ = √((w/2)² + (h/2)²) is the half-diagonal.
 - **Gain:**
 
-      log G_t(u, v, b) = Σ_{k=1..2} [ a_{t,k} + c_{k,1}·u² + c_{k,2}·u·v + c_{k,3}·v² ] · s_k[b]
+      log G_t(u, v, b) = Σ_{k=1..2} [ a_{t,k} + c_{k,1}·u + c_{k,2}·v + c_{k,3}·u² + c_{k,4}·u·v + c_{k,5}·v² ] · s_k[b]
 
 - **Captured value** = true value × G. The **corrected value** = captured value / G.
 
@@ -230,11 +230,17 @@ For tile *t*, sensor pixel (*x*, *y*) and band *b* with wavelength λ_b:
 |---|---|---|
 | s_k | 2 × n_bands | shared spectral shapes, orthonormal over bands; sign fixed so that Σ_b s_k[b] ≥ 0 |
 | a_{t,k} | n_tiles × 2 | per-tile amplitude of each shape |
-| c_{k,·} | 2 × 3 | shared camera-frame quadric (u², uv, v²) for each shape |
+| c_{k,·} | 2 × 5 | shared camera-frame pattern (u, v, u², uv, v²) for each shape |
 
-- **No constant or linear terms in the field.** The constant is absorbed by
-  a_{t,k}. A linear camera-frame term is unobservable under translation: it
-  equals a painting-frame tilt plus per-tile constants.
+- **No constant term in the field.** It is absorbed by a_{t,k}.
+- **Linear terms are in the field, fixed by the tilt gauge (changed 2026-12-06).**
+  Under translation a linear camera-frame term and tile gains that rise
+  steadily across the mosaic fit the overlaps equally. Version 1 left the
+  linear terms out (Goldman's choice, made for symmetric lens vignetting). That
+  put the whole trend into the tile gains and so added a brightness ramp across
+  every real mosaic: up to 1.4–1.7× at one end (§2, Calls made by Claude).
+  Blocks written by version 1 hold a 2 × 3 field; it is read as the quadric with
+  zero linear terms, so their corrected mosaics stay reproducible.
 - **Quadric, not quartic.** The quartic overfits on Inmaculada (§Measurements 1).
 
 ### 2. Reference level (gauge) — user decision: tile average
@@ -248,6 +254,19 @@ band**. For each k:
 So each band's average level across the tiles stays as captured, and no tile is
 privileged (Goldman's geometric-mean exposure). The room-light gradient fixed
 to the painting stays in the data: it isn't a seam, and overlaps cannot see it.
+
+**Tilt gauge (2026-12-06).** Overlaps cannot see a brightness ramp across the
+mosaic either. The fit therefore keeps the tile amplitudes free of any linear
+trend over the tile layout, and the linear camera terms carry what the
+overlaps say. The correction then never adds a ramp across the mosaic: the
+large-scale brightness stays as captured, like the room-light gradient.
+- The trend directions come from the samples themselves: for each tile, the
+  (u, v) at which one fixed canvas point falls on its sensor (the tile-graph
+  least-squares fit of the linear design columns). This handles tiles that are
+  rotated against the canvas (Croke's are turned 180° from Pedro's).
+- A direction in which the tiles hardly spread (`TILT_MIN_SPREAD` = 0.1 of the
+  main one, e.g. across a single row) cannot show a linear term; that term is
+  held at 0 instead.
 
 ### 3. Fit
 
@@ -264,8 +283,8 @@ to the painting stays in the data: it isn't a seam, and overlaps cannot see it.
      `FLOOR` = 0.004 × reflectance scale factor.
 2. **Stage 1, per band** (Goldman's two rounds):
    - least squares on D_b = log Iᵢ − log Iⱼ with the design (+tile i, −tile j
-     amplitudes; shared quadric at (uᵢ, vᵢ) minus at (u_j, v_j)) and a
-     sum-to-zero gauge row on the amplitudes;
+     amplitudes; shared linear + quadric terms at (uᵢ, vᵢ) minus at (u_j, v_j))
+     and the gauge rows of §2 (sum of the amplitudes; tilt);
    - drop the worst 10 % |residuals| of that band, refit.
 3. **Stage 2.** SVD of the stage-1 parameter matrix (rows: amplitudes and field
    coefficients; columns: bands). s₁, s₂ = the top two right singular vectors.
@@ -284,8 +303,10 @@ to the painting stays in the data: it isn't a seam, and overlaps cannot see it.
    - **Data.** At least 2 pairs and 200 blocks. A tile with no sampled pair gets
      amplitude 0 (the gauge mean) and is named in a warning.
    - **Plausibility.** G must lie in [1/3, 3] at every tile, sensor corner and
-     band. If it doesn't, refit without the camera-frame field (gain per tile
-     with two shapes). If it still doesn't, refuse.
+     band. If it doesn't, refit without the camera-frame quadric (gain per tile
+     and the linear camera terms, with two shapes; fallback
+     `no_camera_quadric`). If it still doesn't, refuse. The same fallback is
+     used when the overlaps cannot see the quadric (`FIELD_MIN_CONDITION`).
    - **Benefit.** The held-out "all bands" mismatch after must be lower than
      before. If it isn't, refuse.
    - **Refusing** means no corrected files are written, a clear message is shown,
@@ -310,13 +331,14 @@ to the painting stays in the data: it isn't a seam, and overlaps cannot see it.
    argument; without it the output is unchanged.
 4. **Parameters.** `placement.json` gains a `"photometric"` block, written by
    atomic replace (temp file + `os.replace`). It holds:
-   - `model`: `"camera-field-quadric + tile-gain, 2 spectral shapes"`, `version: 1`;
+   - `model`: `"camera-field (linear + quadric) + tile-gain, 2 spectral shapes"`,
+     `version: 2` (version 1, until 2026-12-05: quadric only);
    - `run_fingerprint`: the geometry this correction belongs to;
-   - `formula`: `corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u², uv, v²]) * s[k][band])`;
+   - `formula`: `corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u, v, u², uv, v²]) * s[k][band])`;
    - normalisation: centre, ρ, monomial order;
    - `wavelengths`, `spectral_shapes`, `tile_amplitudes` (by tile name),
      `camera_field`;
-   - `gauge`: `"geometric mean of G over tiles and sensor = 1 per band"`;
+   - `gauge`: the level and tilt gauges of §2 in words;
    - `files`, `fallback_used`, `warnings`, `diagnostics` (step 6 of §3), `date`,
      `orthostitch_version`;
    - `constants`: the sampling, fit and guard constants the correction was made with.
@@ -468,6 +490,25 @@ switches the photometric tests to a 3×2 grid of crops.
   - feature branch; no Claude attribution in commits.
 
 ## Calls made by Claude (open to correction)
+
+- **Tilt gauge (2026-12-06), after the user's report** that one end of every
+  corrected mosaic (the right on Pedro José and Inmaculada, the forehead side on
+  Croke) looked blown out. Measured on the version-1 outputs:
+  - a straight ramp across the canvas explained 66–79 % of the whole correction
+    map, worth 0.69–1.43× (Pedro), 0.79–1.29× (Inmaculada) and 0.79–1.28×
+    (Croke) between corners at 650 nm;
+  - on the lossless mosaic, Pedro's gilded frame and Inmaculada's backdrop show
+    no matching steps; Inmaculada's backdrop even gained a 0.3 log step at a
+    seam where the lossless one is continuous;
+  - in camera coordinates the ramp points the same way on all three artworks
+    (along sensor +y), although Croke's tiles are rotated 180° on the canvas
+    against the other two. A room-light effect would point anywhere; one fixed
+    to the camera belongs in the camera pattern.
+
+  Fix: linear camera terms plus the tilt gauge (§1, §2). The overlaps are fitted
+  as well as before; only the unobservable ramp is no longer invented. If wrong
+  (a real exposure drift that rose steadily across the scan), that ramp would
+  stay in the corrected mosaic, as it is in the lossless one.
 
 - **Spatial model:** gain per tile + one shared camera-frame quadric. The
   following are left out:

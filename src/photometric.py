@@ -27,8 +27,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import envi_io  # noqa: E402
 import stitcher  # noqa: E402
 from eval_context import RunError, load_run, run_fingerprint  # noqa: E402
-from photometric_model import (N_SHAPES, PhotometricModel, gain_range,  # noqa: E402
-                               monomials, normalize_gauge, sensor_norm)
+from photometric_model import (MONOMIALS, N_LINEAR, N_SHAPES,  # noqa: E402
+                               PhotometricModel, gain_range, monomials,
+                               normalize_gauge, sensor_norm)
 
 # --- sampling of overlap blocks ---------------------------------------------
 BLOCK = 8                  # block size, canvas px
@@ -42,9 +43,9 @@ EVAL_OFFSET = 4            # evaluation grid offset from the fit grid (px)
 # --- outputs ------------------------------------------------------------------
 SUFFIX = "_photocorr"
 CHUNK = 1_000_000          # mosaic pixels corrected per batch (bounds memory)
-DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame quadric + '
-               'tile gain, 2 spectral shapes (photometric v1). Parameters: placement.json '
-               '"photometric" block. Lossless mosaic: {name}_pano.bil')
+DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame linear + '
+               'quadric + tile gain, 2 spectral shapes (photometric v2). Parameters: '
+               'placement.json "photometric" block. Lossless mosaic: {name}_pano.bil')
 
 # --- guards (Hugin-style plausibility, design §3 step 7) ------------------------
 # allowed G at every tile, sensor position and band. Measured blue-band gains of
@@ -52,14 +53,23 @@ DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame qu
 GAIN_RANGE = (1.0 / 3.0, 3.0)
 MIN_PAIRS = 2
 MIN_BLOCKS = 200
-# the camera-frame field is fitted only when the overlaps can see all of it: the
+# the camera-frame quadric is fitted only when the overlaps can see all of it: the
 # smallest / largest singular value of its design columns, after projecting out the
 # tile gains (real artworks 0.43-0.77; a single row of tiles cannot see v^2: ~1e-4)
 FIELD_MIN_CONDITION = 0.05
+# tilt gauge: a direction in which the tiles' positions spread less than this
+# fraction of the main direction (e.g. across a single row) holds its linear
+# camera term at 0 instead of keeping the tile gains free of a trend along it
+TILT_MIN_SPREAD = 0.1
 
-MODEL_NAME = "camera-field-quadric + tile-gain, 2 spectral shapes"
-FORMULA = "corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u², uv, v²]) * s[k][band])"
-GAUGE = "geometric mean of G over tiles and sensor = 1 per band"
+MODEL_VERSION = 2          # 1 (until 2026-12-05): no linear camera terms
+MODEL_NAME = "camera-field (linear + quadric) + tile-gain, 2 spectral shapes"
+FORMULA = ("corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u, v, u², uv, v²]) "
+           "* s[k][band])")
+GAUGE = ("geometric mean of G over tiles and sensor = 1 per band; tile gains have no "
+         "linear trend across the mosaic (overlaps cannot separate it from the linear "
+         "camera terms, which carry it)")
+NO_QUADRIC = "no_camera_quadric"
 PHOTO_ONLY = "photometric correction is implemented for hyperspectral (ENVI) runs only"
 
 
@@ -177,20 +187,50 @@ def _log_ratio(samples, floor):
 
 
 def _design(samples, h, w, n_tiles, use_field):
-    """Pair design matrix F (+tile i, -tile j, field monomials at i minus at j)
-    and the gauge matrix G (sum of the tile amplitudes)."""
+    """Pair design matrix F (+tile i, -tile j, camera-field monomials at i minus
+    at j: the linear terms always, the quadric with use_field) and the gauge
+    matrix G (see _gauge)."""
     cx, cy, rho = sensor_norm(h, w)
-    ncol = n_tiles + (3 if use_field else 0)
-    F = np.zeros((samples.n, ncol))
+    nf = len(MONOMIALS) if use_field else N_LINEAR
+    F = np.zeros((samples.n, n_tiles + nf))
     rows = np.arange(samples.n)
     np.add.at(F, (rows, samples.ti), 1.0)
     np.add.at(F, (rows, samples.tj), -1.0)
-    if use_field:
-        F[:, n_tiles:] = (monomials((samples.xi - cx) / rho, (samples.yi - cy) / rho)
-                          - monomials((samples.xj - cx) / rho, (samples.yj - cy) / rho))
+    F[:, n_tiles:] = (monomials((samples.xi - cx) / rho, (samples.yi - cy) / rho)
+                      - monomials((samples.xj - cx) / rho, (samples.yj - cy) / rho))[:, :nf]
+    return F, _gauge(F, n_tiles)
+
+
+def _gauge(F, n_tiles):
+    """Penalty matrix pinning what the overlaps cannot see.
+
+    Level: the sum of the tile amplitudes. Tilt: a camera pattern brighter on one
+    side of the sensor and tile gains rising steadily across the mosaic fit the
+    overlaps equally (Goldman 2010 §5.2). The tile amplitudes are kept free of that
+    trend, so the correction never adds a brightness ramp across the mosaic: the
+    trend goes to the linear camera terms. Along a direction in which the tiles do
+    not spread (a single row) the linear term is invisible and is held at 0."""
+    ncol = F.shape[1]
     g = np.zeros(ncol)
     g[:n_tiles] = 1.0
-    return F, np.outer(g, g)
+    G = np.outer(g, g)
+    A, B = F[:, :n_tiles], F[:, n_tiles:n_tiles + N_LINEAR]
+    linked = np.abs(A).sum(axis=0) > 0
+    if not linked.any():
+        return G
+    # (u, v) at which one fixed canvas point falls on each tile's sensor, up to a constant
+    Z = np.linalg.lstsq(A, B, rcond=None)[0]
+    Z[~linked] = 0.0
+    Z[linked] -= Z[linked].mean(axis=0)
+    U, sv, Vt = np.linalg.svd(Z, full_matrices=False)
+    for k in range(N_LINEAR):
+        h = np.zeros(ncol)
+        if sv[0] > 1e-9 and sv[k] >= TILT_MIN_SPREAD * sv[0]:
+            h[:n_tiles] = U[:, k]                       # tile amplitudes: no trend along k
+        else:
+            h[n_tiles:n_tiles + N_LINEAR] = Vt[k]       # linear camera term along k: 0
+        G += np.outer(h, h)
+    return G
 
 
 def _penalty(A):
@@ -258,7 +298,8 @@ def fit(samples, h, w, tiles, wavelengths, use_field=True, rows=None, floor=FLOO
     gamma = _stage3(F, G, D, W, S)
     gamma = _stage3(F, G, D, _outlier_round(D - F @ gamma @ S, W), S)
     amps = gamma[:T].copy()
-    field = gamma[T:].T.copy() if use_field else np.zeros((S.shape[0], 3))
+    field = np.zeros((S.shape[0], len(MONOMIALS)))
+    field[:, :F.shape[1] - T] = gamma[T:].T          # columns follow MONOMIALS
     used = W.any(axis=1)
     linked = np.array([bool(used[(samples.ti == t) | (samples.tj == t)].any()) for t in range(T)])
     if linked.any() and not linked.all():
@@ -346,15 +387,16 @@ def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR):
 
 
 def field_conditioning(samples, h, w, n_tiles, floor=FLOOR):
-    """How well the overlaps observe the camera-frame field: smallest / largest
+    """How well the overlaps observe the camera-frame quadric: smallest / largest
     singular value of its design columns after projecting out the tile gains
-    (0 = some field direction is invisible, e.g. v^2 in a single row of tiles)."""
+    (0 = some direction is invisible, e.g. v^2 in a single row of tiles). The
+    linear terms are not judged: the tilt gauge fixes them (see _gauge)."""
     _, valid = _log_ratio(samples, floor)
     rows = valid.any(axis=1)
     if rows.sum() < 3:
         return 0.0
     F, _ = _design(samples, h, w, n_tiles, True)
-    A, B = F[rows, :n_tiles], F[rows, n_tiles:]
+    A, B = F[rows, :n_tiles], F[rows, n_tiles + N_LINEAR:]
     resid = B - A @ np.linalg.lstsq(A, B, rcond=None)[0]
     sv = np.linalg.svd(resid, compute_uv=False)
     return float(sv.min() / sv.max()) if sv.max() > 0 else 0.0
@@ -484,7 +526,7 @@ def _constants():
     """The sampling, fit and guard constants this correction was made with."""
     names = ("BLOCK", "MARGIN", "BRIGHT", "FLOOR", "FLAT_KEEP", "MAX_BLOCKS_PER_PAIR",
              "OUTLIER_FRAC", "CV_CELL", "N_SHAPES", "GAIN_RANGE", "MIN_PAIRS", "MIN_BLOCKS",
-             "FIELD_MIN_CONDITION")
+             "FIELD_MIN_CONDITION", "TILT_MIN_SPREAD")
     g = globals()
     return {n: list(g[n]) if isinstance(g[n], tuple) else g[n] for n in names}
 
@@ -530,15 +572,16 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
     fallback, notes = None, []
     conditioning = field_conditioning(samples, h, w, len(tiles), floor)
     if conditioning < FIELD_MIN_CONDITION:
-        fallback = "no_camera_field"
-        notes.append(f"camera-frame field not observable from these overlaps (conditioning "
-                     f"{conditioning:.2g} < {FIELD_MIN_CONDITION}); fitted gains per tile only")
+        fallback = NO_QUADRIC
+        notes.append(f"camera-frame quadric not observable from these overlaps (conditioning "
+                     f"{conditioning:.2g} < {FIELD_MIN_CONDITION}); fitted tile gains and the "
+                     "linear camera terms only")
     model, info = fit(samples, h, w, tiles, wl, use_field=fallback is None, floor=floor)
     if not plausible(model, h, w):
         if fallback is None:
-            fallback = "no_camera_field"
-            notes.append("the camera-frame field gave implausible gains; fitted gains per "
-                         "tile only")
+            fallback = NO_QUADRIC
+            notes.append("the camera-frame quadric gave implausible gains; fitted tile gains "
+                         "and the linear camera terms only")
             model, info = fit(samples, h, w, tiles, wl, use_field=False, floor=floor)
         if not plausible(model, h, w):
             lo, hi = gain_range(model, h, w)
@@ -552,7 +595,7 @@ def run(out_dir, tiles_dir=None, ortho_path=None):
     files = write_corrected(ctx, model)
     warnings = notes + [f"tile {n} has no usable overlap; gain left at the average"
                         for n in info["unlinked_tiles"]]
-    block = {"model": MODEL_NAME, "version": 1, "run_fingerprint": ctx.fingerprint,
+    block = {"model": MODEL_NAME, "version": MODEL_VERSION, "run_fingerprint": ctx.fingerprint,
              "formula": FORMULA, "gauge": GAUGE, **model.to_dict(), "files": files,
              "fallback_used": fallback, "warnings": warnings,
              "diagnostics": {"cv": cv, "n_pairs": n_pairs, "n_blocks": samples.n,

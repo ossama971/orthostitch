@@ -160,6 +160,9 @@ overlaps, one gain per tile plus a brightness pattern in the camera frame shared
 by every snapshot (e.g. from a white reference taken once under fixed lamps), both
 along two shared spectral shapes. It then writes a **separate, clearly labelled**
 corrected mosaic. The lossless mosaic is always written as well and never changes.
+The correction only evens out the tiles: overlaps cannot see brightness changes
+across the whole painting (room lighting, a steady ramp), so it leaves the
+large-scale brightness as captured.
 
 ```bash
 # stitch and correct in one go (off by default)

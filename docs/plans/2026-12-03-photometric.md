@@ -1,5 +1,7 @@
 # Optional Photometric Correction (`photometric`) Implementation Plan
 
+> **Superseded in part (2026-12-06):** the camera field now has linear terms (u, v) fixed by a tilt gauge, so the field is 2 × 5, the block is `version: 2`, and the fallback is `no_camera_quadric` (the linear terms stay). See the spec, §1–§2 and "Calls made by Claude". The tasks below are the record of the original implementation.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add an opt-in photometric correction for hyperspectral runs. It fits a shared camera-frame brightness pattern plus a gain per tile, along two shared spectral shapes, from the tile overlaps. It writes a clearly labelled corrected mosaic next to the untouched lossless one and stores every parameter in `placement.json`. `evaluate`, the CLI and the GUI learn about it.

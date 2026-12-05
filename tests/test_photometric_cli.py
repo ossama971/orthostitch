@@ -95,8 +95,8 @@ def test_fallback_then_refusal(tmp_path, stitched_photo_hsi_run, monkeypatch, ca
     answers = iter([False, True])
     monkeypatch.setattr(photometric, "plausible", lambda m, h, w: next(answers))
     block = photometric.run(run)
-    assert block["fallback_used"] == "no_camera_field"
-    assert np.all(np.asarray(block["camera_field"]) == 0)
+    assert block["fallback_used"] == photometric.NO_QUADRIC
+    assert np.all(np.asarray(block["camera_field"])[:, 2:] == 0)      # quadric dropped, linear kept
 
     run2 = _copy(stitched_photo_hsi_run, tmp_path, "run2")
     monkeypatch.setattr(photometric, "plausible", lambda m, h, w: False)
@@ -253,8 +253,8 @@ def test_unobservable_field_falls_back(tmp_path, stitched_photo_hsi_run, monkeyp
     run = _copy(stitched_photo_hsi_run, tmp_path)
     monkeypatch.setattr(photometric, "field_conditioning", lambda *a, **kw: 1e-4)
     block = photometric.run(run)
-    assert block["fallback_used"] == "no_camera_field"
-    assert np.all(np.asarray(block["camera_field"]) == 0)
+    assert block["fallback_used"] == photometric.NO_QUADRIC
+    assert np.all(np.asarray(block["camera_field"])[:, 2:] == 0)      # quadric dropped, linear kept
     assert any("not observable" in w for w in block["warnings"])
     assert block["diagnostics"]["field_conditioning"] == pytest.approx(1e-4)
     assert "not observable" in capsys.readouterr().out
