@@ -11,9 +11,12 @@ Design: docs/specs/2026-12-03-photometric-design.md. Every constant below was
 measured on the three hyperspectral artworks (Runs/2026-12-03_photometry-recon).
 """
 
+import argparse
 import itertools
+import json
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,8 +26,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import envi_io  # noqa: E402
 import stitcher  # noqa: E402
-from photometric_model import (N_SHAPES, PhotometricModel, monomials,  # noqa: E402
-                               normalize_gauge, sensor_norm)
+from eval_context import RunError, load_run, run_fingerprint  # noqa: E402
+from photometric_model import (N_SHAPES, PhotometricModel, gain_range,  # noqa: E402
+                               monomials, normalize_gauge, sensor_norm)
 
 # --- sampling of overlap blocks ---------------------------------------------
 BLOCK = 8                  # block size, canvas px
@@ -41,6 +45,21 @@ CHUNK = 1_000_000          # mosaic pixels corrected per batch (bounds memory)
 DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame quadric + '
                'tile gain, 2 spectral shapes (photometric v1). Parameters: placement.json '
                '"photometric" block. Lossless mosaic: {name}_pano.bil')
+
+# --- guards (Hugin-style plausibility, design §3 step 7) ------------------------
+GAIN_RANGE = (0.5, 2.0)    # allowed G at every tile, sensor position and band
+MIN_PAIRS = 2
+MIN_BLOCKS = 200
+
+MODEL_NAME = "camera-field-quadric + tile-gain, 2 spectral shapes"
+FORMULA = "corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u², uv, v²]) * s[k][band])"
+GAUGE = "geometric mean of G over tiles and sensor = 1 per band"
+PHOTO_ONLY = "photometric correction is implemented for hyperspectral (ENVI) runs only"
+
+
+class PhotometricRefused(Exception):
+    """The correction was not written (message says why); stitch outputs are complete."""
+
 
 # --- fit ----------------------------------------------------------------------
 OUTLIER_FRAC = 0.10        # worst residuals dropped per band in the second round (Goldman)
@@ -361,3 +380,135 @@ def write_corrected(ctx, model):
     rgb = np.ascontiguousarray(np.rot90(rgb, ctx.rot_k, axes=(0, 1)))
     cv2.imwrite(str(paths["preview"]), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     return {"mosaic": paths["mosaic"].name, "preview": paths["preview"].name}
+
+
+# ----------------------------------------------------------------------------
+# guards, file housekeeping and the command (design §3 step 7, §4, §5)
+# ----------------------------------------------------------------------------
+def plausible(model, h, w):
+    """True when G stays within GAIN_RANGE at every tile, sensor position and band."""
+    lo, hi = gain_range(model, h, w)
+    return GAIN_RANGE[0] <= lo and hi <= GAIN_RANGE[1]
+
+
+def benefit_ok(cv):
+    """True when the held-out mismatch (all bands) is lower after correction."""
+    return cv["after"]["robust_sigma"]["all"] < cv["before"]["robust_sigma"]["all"]
+
+
+def remove_corrected(out_dir, name):
+    """Delete this run's corrected mosaic, header and preview; returns what was removed."""
+    removed = []
+    for p in corrected_paths(out_dir, name).values():
+        if p.exists():
+            p.unlink()
+            removed.append(p)
+    return removed
+
+
+def valid_corrected_preview(out_dir, name):
+    """The corrected preview, if placement.json holds a correction made for
+    this stitch (matching run fingerprint) and its files exist; else None."""
+    pj = Path(out_dir) / "placement.json"
+    try:
+        report = json.loads(pj.read_text())
+    except (OSError, ValueError):
+        return None
+    block = report.get("photometric")
+    paths = corrected_paths(out_dir, name)
+    if (not block or block.get("run_fingerprint") != run_fingerprint(report)
+            or not paths["mosaic"].is_file() or not paths["preview"].is_file()):
+        return None
+    return paths["preview"]
+
+
+def _write_block(out_dir, block):
+    """Store the block in placement.json by atomic replace."""
+    pj = Path(out_dir) / "placement.json"
+    report = json.loads(pj.read_text())
+    report["photometric"] = block
+    tmp = pj.with_name("placement.json.tmp")
+    tmp.write_text(json.dumps(report, indent=2))
+    os.replace(tmp, pj)
+
+
+def _pct(v):
+    return "n/a" if v is None else f"{100 * v:.1f}%"
+
+
+def _deg(v):
+    return "n/a" if v is None else f"{v:.2f}°"
+
+
+def run(out_dir, tiles_dir=None, ortho_path=None):
+    """Correct a finished hyperspectral run; returns the stored block.
+
+    Raises PhotometricRefused (nothing written) or eval_context.RunError."""
+    t0 = time.time()
+    ctx = load_run(out_dir, tiles_dir, ortho_path)
+    if ctx.loader.wavelengths is None:
+        raise PhotometricRefused(PHOTO_ONLY)
+    h, w = ctx.loader.shape
+    tiles, wl = list(ctx.loader.names), ctx.loader.wavelengths
+    floor = FLOOR * ctx.loader.reflectance_scale
+    samples = sample_overlaps(ctx)
+    n_pairs = len(set(zip(samples.ti.tolist(), samples.tj.tolist())))
+    if n_pairs < MIN_PAIRS or samples.n < MIN_BLOCKS:
+        raise PhotometricRefused(f"too little overlap data ({n_pairs} pairs, {samples.n} blocks)")
+    fallback = None
+    model, info = fit(samples, h, w, tiles, wl, use_field=True, floor=floor)
+    if not plausible(model, h, w):
+        fallback = "no_camera_field"
+        model, info = fit(samples, h, w, tiles, wl, use_field=False, floor=floor)
+        if not plausible(model, h, w):
+            lo, hi = gain_range(model, h, w)
+            raise PhotometricRefused(f"implausible gains (range {lo:.2f}–{hi:.2f}, allowed "
+                                     f"{GAIN_RANGE[0]}–{GAIN_RANGE[1]})")
+    cv = cross_validate(samples, h, w, tiles, wl, use_field=fallback is None, floor=floor)
+    if not benefit_ok(cv):
+        raise PhotometricRefused("correction would not improve held-out consistency ("
+                                 f"{_pct(cv['before']['robust_sigma']['all'])} -> "
+                                 f"{_pct(cv['after']['robust_sigma']['all'])})")
+    files = write_corrected(ctx, model)
+    warnings = [f"tile {n} has no usable overlap; gain left at the average"
+                for n in info["unlinked_tiles"]]
+    block = {"model": MODEL_NAME, "version": 1, "run_fingerprint": ctx.fingerprint,
+             "formula": FORMULA, "gauge": GAUGE, **model.to_dict(), "files": files,
+             "fallback_used": fallback, "warnings": warnings,
+             "diagnostics": {"cv": cv, "n_pairs": n_pairs, "n_blocks": samples.n,
+                             "shape_energy": info["shape_energy"],
+                             "seconds": round(time.time() - t0, 3)},
+             "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "orthostitch_version": stitcher._version()}
+    _write_block(ctx.out_dir, block)
+    b, a = cv["before"], cv["after"]
+    print(f"  photometric correction: held-out mismatch {_pct(b['robust_sigma']['all'])} -> "
+          f"{_pct(a['robust_sigma']['all'])}")
+    print(f"  inter-tile spectral angle {_deg(b['sam_median_deg'])} -> "
+          f"{_deg(a['sam_median_deg'])} (median)")
+    if fallback:
+        print(f"  fallback: {fallback} (the camera-frame field gave implausible gains)")
+    for msg in warnings:
+        print(f"  warning: {msg}")
+    print(f"  wrote {files['mosaic']} and {files['preview']} (lossless mosaic unchanged)")
+    return block
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Optional photometric correction of a finished hyperspectral OrthoStitch "
+                    "run (writes <name>_pano_photocorr.bil next to the lossless mosaic)")
+    ap.add_argument("--run", required=True, help="stitch output folder (contains placement.json)")
+    ap.add_argument("--tiles", help="tiles folder (overrides the run's provenance)")
+    ap.add_argument("--ortho", help="ortho image (overrides the run's provenance)")
+    args = ap.parse_args(argv)
+    try:
+        run(args.run, args.tiles, args.ortho)
+        return 0
+    except (RunError, PhotometricRefused) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

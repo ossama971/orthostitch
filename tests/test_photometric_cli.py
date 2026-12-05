@@ -1,0 +1,149 @@
+import json
+import shutil
+
+import numpy as np
+import pytest
+
+import photometric
+from eval_context import load_run
+from photometric_model import PhotometricModel
+from tests.conftest import TILE_H, TILE_W
+
+BLOCK_KEYS = {"model", "version", "run_fingerprint", "formula", "gauge", "tiles", "wavelengths",
+              "spectral_shapes", "tile_amplitudes", "camera_field", "normalisation", "files",
+              "fallback_used", "warnings", "diagnostics", "date", "orthostitch_version"}
+DIAG_KEYS = {"cv", "n_pairs", "n_blocks", "shape_energy", "seconds"}
+
+
+def _copy(src, tmp_path, name="run"):
+    dst = tmp_path / name
+    shutil.copytree(src, dst)
+    return dst
+
+
+def _report(run):
+    return json.loads((run / "placement.json").read_text())
+
+
+def _no_corrected_files(run, name):
+    return not any(run.glob(f"{name}_pano_photocorr*"))
+
+
+def test_cli_corrects_run(tmp_path, stitched_photo_hsi_run, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    assert photometric.main(["--run", str(run)]) == 0
+    block = _report(run)["photometric"]
+    assert set(block) == BLOCK_KEYS and set(block["diagnostics"]) == DIAG_KEYS
+    assert block["run_fingerprint"] == load_run(run).fingerprint
+    cv = block["diagnostics"]["cv"]
+    assert cv["after"]["robust_sigma"]["all"] < cv["before"]["robust_sigma"]["all"]
+    assert block["fallback_used"] is None and block["warnings"] == []
+    assert block["files"] == {"mosaic": "HSI_pano_photocorr.bil",
+                              "preview": "HSI_pano_photocorr_rgb.png"}
+    assert photometric.valid_corrected_preview(run, "HSI") == run / "HSI_pano_photocorr_rgb.png"
+    out = capsys.readouterr().out
+    assert "held-out mismatch" in out and "inter-tile spectral angle" in out
+
+
+def test_geometry_untouched(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    before, fp = _report(run), load_run(run).fingerprint
+    photometric.run(run)
+    after = _report(run)
+    assert {k: v for k, v in after.items() if k != "photometric"} == before
+    assert load_run(run).fingerprint == fp
+
+
+def test_gauge_from_block(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    m = PhotometricModel.from_dict(photometric.run(run))
+    ys, xs = np.mgrid[0:TILE_H, 0:TILE_W]
+    total = sum(m.log_gain(t, xs, ys).mean(axis=0) for t in range(len(m.tiles))) / len(m.tiles)
+    assert np.all(np.abs(total) < 1e-6)
+
+
+def test_photo_run_refused(tmp_path, stitched_png_run, capsys):
+    run = _copy(stitched_png_run, tmp_path)
+    assert photometric.main(["--run", str(run)]) == 2
+    assert "hyperspectral (ENVI) runs only" in capsys.readouterr().err
+    assert _no_corrected_files(run, "VIS") and "photometric" not in _report(run)
+
+
+def test_old_run_needs_paths(tmp_path, stitched_photo_hsi_run, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    rep = _report(run)
+    rep.pop("provenance")
+    (run / "placement.json").write_text(json.dumps(rep))
+    assert photometric.main(["--run", str(run)]) == 2
+    assert "--tiles" in capsys.readouterr().err
+
+
+def test_too_little_data_refused(tmp_path, stitched_photo_hsi_run, monkeypatch, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    monkeypatch.setattr(photometric, "MIN_BLOCKS", 10 ** 9)
+    assert photometric.main(["--run", str(run)]) == 2
+    assert "too little overlap data" in capsys.readouterr().err
+    assert _no_corrected_files(run, "HSI") and "photometric" not in _report(run)
+
+
+def test_fallback_then_refusal(tmp_path, stitched_photo_hsi_run, monkeypatch, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    answers = iter([False, True])
+    monkeypatch.setattr(photometric, "plausible", lambda m, h, w: next(answers))
+    block = photometric.run(run)
+    assert block["fallback_used"] == "no_camera_field"
+    assert np.all(np.asarray(block["camera_field"]) == 0)
+
+    run2 = _copy(stitched_photo_hsi_run, tmp_path, "run2")
+    monkeypatch.setattr(photometric, "plausible", lambda m, h, w: False)
+    assert photometric.main(["--run", str(run2)]) == 2
+    assert "implausible gains" in capsys.readouterr().err
+    assert _no_corrected_files(run2, "HSI") and "photometric" not in _report(run2)
+
+
+def test_benefit_guard_refuses(tmp_path, stitched_photo_hsi_run, monkeypatch, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    monkeypatch.setattr(photometric, "benefit_ok", lambda cv: False)
+    assert photometric.main(["--run", str(run)]) == 2
+    assert "would not improve" in capsys.readouterr().err
+    assert _no_corrected_files(run, "HSI") and "photometric" not in _report(run)
+
+
+def test_benefit_ok_compares_held_out_all():
+    cv = lambda b, a: {"before": {"robust_sigma": {"all": b}}, "after": {"robust_sigma": {"all": a}}}
+    assert photometric.benefit_ok(cv(0.10, 0.05))
+    assert not photometric.benefit_ok(cv(0.10, 0.10))
+    assert not photometric.benefit_ok(cv(0.10, 0.12))
+
+
+def test_plausible_uses_gain_range(stitched_photo_hsi_run):
+    ctx = load_run(stitched_photo_hsi_run)
+    m, _ = photometric.fit(photometric.sample_overlaps(ctx), TILE_H, TILE_W,
+                           list(ctx.loader.names), ctx.loader.wavelengths)
+    assert photometric.plausible(m, TILE_H, TILE_W)
+    m.amplitudes[0] += 3.0                       # a tile ~20x brighter than possible
+    assert not photometric.plausible(m, TILE_H, TILE_W)
+
+
+def test_rerun_is_idempotent(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    first = photometric.run(run)
+    data1 = (run / "HSI_pano_photocorr.bil").read_bytes()
+    second = photometric.run(run)
+    for b in (first, second):
+        b.pop("date")
+        b["diagnostics"].pop("seconds")
+    assert first == second
+    assert (run / "HSI_pano_photocorr.bil").read_bytes() == data1
+    assert (run / "placement.json").read_text().count('"photometric":') == 1
+
+
+def test_remove_corrected(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    photometric.run(run)
+    paths = photometric.corrected_paths(run, "HSI")
+    removed = photometric.remove_corrected(run, "HSI")
+    assert sorted(removed) == sorted(paths.values())
+    assert not any(p.exists() for p in paths.values())
+    assert photometric.remove_corrected(run, "HSI") == []
+    assert photometric.valid_corrected_preview(run, "HSI") is None
