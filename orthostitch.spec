@@ -74,6 +74,7 @@ a = Analysis(
         # optional photometric correction
         'photometric_model',
         'photometric',
+        'photometric_blend',
         'eval_photometric',
         'matplotlib.backends.backend_agg',
         # rawpy optional import guard: if rawpy not installed the GUI still works

@@ -1,0 +1,192 @@
+import numpy as np
+from scipy import ndimage as ndi
+
+from photometric_blend import BlendMaps, blend_grids, feather_weights, grid_for, robust_smooth
+
+CANVAS = (160, 300)
+BOXES = [(0, 160, 0, 180), (0, 160, 120, 300)]       # overlap: columns 120-179
+NB = 3
+FLOOR = 0.004
+
+
+def _scene(shape=CANVAS):
+    y, x = np.mgrid[0:shape[0], 0:shape[1]].astype(float)
+    base = 0.3 + 0.1 * np.sin(x / 40.0) * np.cos(y / 30.0)
+    base[:, 150:] += 0.4                               # a sharp edge inside the overlap
+    return base[..., None] * np.array([1.0, 0.9, 0.8])
+
+
+def _diff(shape=CANVAS):
+    """Smooth disagreement between the tiles (log), up to +-0.08."""
+    y, x = np.mgrid[0:shape[0], 0:shape[1]].astype(float)
+    return 0.08 * np.sin(y / 30.0) * np.cos(x / 40.0)
+
+
+def _images(shape=CANVAS, shift=0):
+    """Tile A sees the scene x exp(+d/2), tile B x exp(-d/2). shift: A's copy of the
+    edge lands `shift` px later (a local misregistration)."""
+    s, d = _scene(shape), _diff(shape)[..., None]
+    a, b = s * np.exp(d / 2), s * np.exp(-d / 2)
+    if shift:
+        a = a.copy()
+        a[:, 150:150 + shift] = a[:, 149:150]
+    return [a, b]
+
+
+def _values(images, boxes):
+    def values(t, box):
+        y0, y1, x0, x1 = box
+        out = images[t][y0:y1, x0:x1].astype(float).copy()
+        by0, by1, bx0, bx1 = boxes[t]
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        out[~((yy >= by0) & (yy < by1) & (xx >= bx0) & (xx < bx1))] = np.nan
+        return out
+    return values
+
+
+def _footprints(boxes):
+    return [np.ones((b[1] - b[0], b[3] - b[2]), bool) for b in boxes]
+
+
+def _blend(images, boxes=BOXES, canvas=CANVAS, sigma=8.0):
+    return blend_grids(_values(images, boxes), _footprints(boxes), boxes, canvas, NB, FLOOR,
+                       sigma=sigma)
+
+
+def _adjusted(maps, images, t, ys, xs):
+    """Tile t's log values after its blend map, at canvas pixels (ys, xs)."""
+    return np.log(images[t][ys, xs]) - maps.log_offset(t, ys, xs)
+
+
+def _cols(y0, y1, x0, x1):
+    ys, xs = np.mgrid[y0:y1, x0:x1]
+    return ys.ravel(), xs.ravel()
+
+
+def test_grid_spacing_follows_sigma():
+    assert [grid_for(s) for s in (3.0, 4.0, 8.0, 16.0)] == [2, 2, 4, 8]
+
+
+def test_feather_weights_sum_to_one_and_fade_across_the_overlap():
+    a, b = feather_weights(_footprints(BOXES), BOXES, CANVAS)
+    np.testing.assert_allclose(a[:, :120], 1.0)
+    np.testing.assert_allclose(b[:, 60:], 1.0)
+    np.testing.assert_allclose(a[:, 120:180] + b[:, :60], 1.0, atol=1e-6)
+    row = a[80, 120:180]
+    assert np.all(np.diff(row) <= 1e-6) and row[0] > 0.9 and row[-1] < 0.1
+
+
+def test_robust_smoothing_ignores_a_misaligned_edge():
+    a, b = _images(shift=2)
+    va, vb = a[:, 120:180], b[:, 120:180]
+    r = np.log(va) - np.log(vb)
+    guide = np.log((va + vb).mean(axis=2) / 2)
+    smooth = robust_smooth(r, np.ones(r.shape, bool), guide, 8.0)
+    truth = np.repeat(_diff()[:, 120:180, None], NB, axis=2)
+    inner = (slice(16, -16), slice(16, -16))
+    assert np.abs(smooth - truth)[inner].max() < 0.01
+    plain = ndi.gaussian_filter(r, (8, 8, 0), mode="nearest")
+    assert np.abs(plain - truth)[inner].max() > 0.05      # a plain blend would leave a halo
+
+
+def test_blend_makes_the_seam_continuous():
+    images = _images()
+    maps = _blend(images)
+    ys, xs = _cols(16, 144, 140, 161)                      # around the middle of the overlap
+    gap = _adjusted(maps, images, 0, ys, xs) - _adjusted(maps, images, 1, ys, xs)
+    raw = np.log(images[0][ys, xs]) - np.log(images[1][ys, xs])
+    assert np.abs(raw).max() > 0.05 and np.abs(gap).max() < 0.01
+
+
+def test_blend_is_zero_away_from_the_overlap():
+    maps = _blend(_images())
+    g = maps.grid
+    ys, xs = _cols(0, 160, 0, 120 - g)
+    assert np.all(maps.log_offset(0, ys, xs) == 0.0)
+    ys, xs = _cols(0, 160, 180 + g, 300)
+    assert np.all(maps.log_offset(1, ys, xs) == 0.0)
+
+
+def test_blend_moves_each_tile_at_most_its_disagreement():
+    maps = _blend(_images())
+    ys, xs = _cols(0, 160, 120, 180)
+    d = np.abs(_diff()[ys, xs])[:, None]
+    for t in (0, 1):
+        assert np.all(np.abs(maps.log_offset(t, ys, xs)) <= d + 0.02)
+
+
+def test_three_tiles_agree_where_they_all_overlap():
+    canvas = (260, 300)
+    boxes = [(0, 170, 0, 180), (0, 170, 120, 300), (90, 260, 60, 240)]
+    _, x = np.mgrid[0:260, 0:300].astype(float)
+    logs = [_diff(canvas) / 2, -_diff(canvas) / 2, 0.05 * np.sin(x / 50.0)]
+    images = [_scene(canvas) * np.exp(lg)[..., None] for lg in logs]
+    maps = _blend(images, boxes, canvas)
+    ys, xs = _cols(106, 154, 136, 164)
+    adj = [_adjusted(maps, images, t, ys, xs) for t in range(3)]
+    for i in range(3):
+        for j in range(i + 1, 3):
+            assert np.abs(adj[i] - adj[j]).max() < 0.02
+
+
+def test_blend_maps_round_trip(tmp_path):
+    maps = _blend(_images())
+    maps.save(tmp_path / "b.npz")
+    back = BlendMaps.load(tmp_path / "b.npz")
+    assert (back.grid, back.sigma, back.n_bands, back.origins) == \
+        (maps.grid, maps.sigma, maps.n_bands, maps.origins)
+    ys, xs = _cols(0, 160, 100, 200)
+    for t in (0, 1):
+        np.testing.assert_array_equal(back.log_offset(t, ys, xs), maps.log_offset(t, ys, xs))
+    s = maps.summary()
+    assert s["tiles_blended"] == 2 and 0 < s["nodes_nonzero_fraction"] < 1
+    assert 0 < s["abs_offset_median"] <= s["abs_offset_p95"] < 0.1
+
+
+def test_log_offset_is_bilinear_in_the_stored_grid():
+    g = np.arange(9, dtype=np.float32).reshape(3, 3, 1)
+    maps = BlendMaps(grids=[g], origins=[(10, 20)], grid=4, sigma=8.0, n_bands=1)
+    got = maps.log_offset(0, np.array([10, 12, 14]), np.array([20, 22, 24]))[:, 0]
+    np.testing.assert_allclose(got, [0.0, 2.0, 4.0])        # node, mid-cell mean, node
+    empty = BlendMaps(grids=[None], origins=[(0, 0)], grid=4, sigma=8.0, n_bands=2)
+    assert np.all(empty.log_offset(0, np.array([1]), np.array([1])) == 0.0)
+
+
+def test_blend_survives_nan_and_dark_bands():
+    a, b = (im.copy() for im in _images())
+    a[60:70, 140:160, :] = np.nan                            # dead pixels inside the overlap
+    a[..., 2] *= 1e-3
+    b[..., 2] *= 1e-3                                        # a band below the floor everywhere
+    maps = _blend([a, b])
+    assert all(g is not None and np.all(np.isfinite(g)) for g in maps.grids)
+    ys, xs = _cols(0, 160, 120, 180)
+    assert np.all(maps.log_offset(0, ys, xs)[:, 2] == 0.0)
+
+
+def test_narrow_overlap_stays_bounded_and_continuous():
+    boxes = [(0, 160, 0, 166), (0, 160, 150, 300)]         # 16 px wide (Pedro has 26 px)
+    images = _images()
+    maps = _blend(images, boxes)
+    ys, xs = _cols(16, 144, 150, 166)
+    for t in (0, 1):
+        assert np.abs(maps.log_offset(t, ys, xs)).max() <= np.abs(_diff()).max() + 0.02
+    ys, xs = _cols(16, 144, 157, 159)
+    gap = _adjusted(maps, images, 0, ys, xs) - _adjusted(maps, images, 1, ys, xs)
+    assert np.abs(gap).max() < 0.02
+
+
+def test_tile_without_overlap_gets_no_map():
+    canvas = (160, 400)
+    boxes = BOXES + [(0, 160, 320, 400)]
+    maps = _blend(_images(canvas) + [_scene(canvas)], boxes, canvas)
+    assert maps.grids[2] is None
+    assert np.all(maps.log_offset(2, np.array([50]), np.array([350])) == 0.0)
+
+
+def test_canvas_border_is_not_a_footprint_edge():
+    """Along the mosaic's outer border both tiles end at the canvas edge: the fade
+    must still run across the overlap there, not drop to 50/50 in one step."""
+    a, _ = feather_weights(_footprints(BOXES), BOXES, CANVAS)
+    for row in (0, 2, 159):
+        assert a[row, 120] > 0.9 and a[row, 179] < 0.1
+        assert np.all(np.diff(a[row, 118:181]) <= 1e-6)
