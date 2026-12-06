@@ -110,6 +110,38 @@ def test_robust_smoothing_filters_only_the_coarse_grid(monkeypatch):
     assert len(seen) == 6 and max(seen) <= r.shape[0] * r.shape[1] / 4
 
 
+def test_blend_in_band_chunks_is_the_same_and_smaller(monkeypatch):
+    """Each pair is smoothed a few bands at a time (one shared strong-edge mask), so
+    the working set does not grow with the band count; the maps do not change."""
+    import tracemalloc
+
+    import photometric_blend as pb
+    nb = 48
+    images = [im[..., :1] * np.linspace(1.0, 0.6, nb) for im in _images(shift=2)]
+    inputs = {}                                    # made outside the measurement
+
+    def values(t, box):
+        if (t, box) not in inputs:
+            inputs[(t, box)] = _values(images, BOXES)(t, box).astype(np.float32)
+        return inputs[(t, box)]
+    pair = (0, 160, 120, 180)
+    for t in (0, 1):
+        values(t, pair)
+    out, peak = {}, {}
+    for chunk in (8, nb):
+        monkeypatch.setattr(pb, "BAND_CHUNK", chunk)
+        tracemalloc.start()
+        try:
+            out[chunk] = blend_grids(values, _footprints(BOXES), BOXES, CANVAS, nb, FLOOR,
+                                     sigma=8.0)
+            peak[chunk] = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    for a, b in zip(out[8].grids, out[nb].grids):
+        np.testing.assert_allclose(a, b, atol=2 * pb.BLEND_QUANTUM)
+    assert peak[8] < 0.5 * peak[nb], peak
+
+
 def test_blend_makes_the_seam_continuous():
     images = _images()
     maps = _blend(images)

@@ -33,6 +33,7 @@ OUTLIER_FLOOR = 0.005      # floor of that robust sigma (log units; about the bl
 MIN_SUPPORT = 0.05         # normalised-convolution support below this uses the fallback scale
 FALLBACK_SCALE = 4.0       # fallback scale, in units of sigma
 BLEND_QUANTUM = 2.0 ** -12  # log units (0.024 %): stored offsets are integer multiples of this
+BAND_CHUNK = 16            # bands smoothed at a time (bounds the working set per pair)
 QUANTUM_MAX = 32767         # ... within the int16 range (|offset| <= 8 log units)
 
 
@@ -132,7 +133,19 @@ def _read_back(c, k, h, w):
     return cy[:, ix0] * (1 - fx)[None, :, None] + cy[:, ix1] * fx[None, :, None]
 
 
-def robust_smooth(r, valid, guide, sigma):
+def strong_edges(valid_any, guide):
+    """(hb, wb) bool: pixels with some valid band whose `guide` gradient is above
+    both its EDGE_QUANTILE quantile there and EDGE_MIN_GRADIENT."""
+    with np.errstate(invalid="ignore"):
+        grad = _gradient(np.asarray(guide, np.float64))
+    ok = np.asarray(valid_any, bool) & np.isfinite(grad)
+    if not ok.any():
+        return ok
+    edge = max(float(np.quantile(grad[ok], EDGE_QUANTILE)), EDGE_MIN_GRADIENT)
+    return ok & (grad > edge)
+
+
+def robust_smooth(r, valid, guide, sigma, strong=None):
     """Smooth field (hb, wb, nb) float32 of the log ratios r, finite everywhere.
 
     Normalised Gaussian convolution of the valid entries, with no weight for
@@ -141,16 +154,12 @@ def robust_smooth(r, valid, guide, sigma):
     the scale grows by FALLBACK_SCALE; without any support the result is 0.
     The convolution runs on bins of grid_for(sigma) px (weighted sums per bin,
     Gaussian narrowed by the binning and the bilinear read-back), which keeps
-    its cost small at every scale; the edge and outlier weights stay per pixel."""
+    its cost small at every scale; the edge and outlier weights stay per pixel.
+    strong: the strong-edge mask when already known (shared by band chunks)."""
     valid = np.asarray(valid, bool)
     r = np.where(valid, np.asarray(r, np.float32), np.float32(0.0))
     m = valid.astype(np.float32)
-    with np.errstate(invalid="ignore"):
-        grad = _gradient(np.asarray(guide, np.float64))
-    ok = valid.any(axis=2) & np.isfinite(grad)
-    if ok.any():
-        edge = max(float(np.quantile(grad[ok], EDGE_QUANTILE)), EDGE_MIN_GRADIENT)
-        m[ok & (grad > edge)] = 0.0
+    m[strong_edges(valid.any(axis=2), guide) if strong is None else strong] = 0.0
     k = grid_for(sigma)
     h, w = r.shape[:2]
 
@@ -272,26 +281,43 @@ def blend_grids(values, footprints, boxes, canvas_shape, n_bands, floor, sigma=N
         if not both.any():
             continue
         vt, vu = np.asarray(values(t, B), np.float32), np.asarray(values(u, B), np.float32)
+        chunks = [(b0, min(b0 + BAND_CHUNK, int(n_bands))) for b0 in range(0, int(n_bands),
+                                                                           BAND_CHUNK)]
+
+        def chunk(b0, b1):
+            a, c = vt[..., b0:b1], vu[..., b0:b1]
+            with np.errstate(invalid="ignore"):
+                return a, c, np.isfinite(a) & np.isfinite(c) & (a > floor) & (c > floor)
+        cnt = np.zeros(both.shape, np.int64)
+        tot = np.zeros(both.shape, np.float64)
+        for b0, b1 in chunks:
+            a, c, ok = chunk(b0, b1)
+            cnt += ok.sum(axis=2)
+            tot += np.where(ok, (a + c) / 2.0, 0.0).sum(axis=2, dtype=np.float64)
+        mean = tot / np.maximum(cnt, 1)
         with np.errstate(invalid="ignore", divide="ignore"):
-            valid = np.isfinite(vt) & np.isfinite(vu) & (vt > floor) & (vu > floor)
-            r = np.where(valid, np.log(np.where(valid, vt, 1.0)) - np.log(np.where(valid, vu, 1.0)),
-                         0.0)
-            cnt = valid.sum(axis=2)
-            mean = np.where(valid, (vt + vu) / 2.0, 0.0).sum(axis=2) / np.maximum(cnt, 1)
             guide = np.where(both & (cnt > 0) & (mean > 0), np.log(np.where(mean > 0, mean, 1.0)),
                              np.nan)
-        S = robust_smooth(r, valid, guide, sigma)
-        for a, b, sign in ((t, u, 1.0), (u, t, -1.0)):
-            ys = boxes[a][0] + np.arange(shapes[a][0]) * grid
-            xs = boxes[a][2] + np.arange(shapes[a][1]) * grid
+        strong = strong_edges(cnt > 0, guide)
+        targets = []                              # (tile, node rows, node cols, px rows, px cols, weight, sign)
+        for a_, b_, sign in ((t, u, 1.0), (u, t, -1.0)):
+            ys = boxes[a_][0] + np.arange(shapes[a_][0]) * grid
+            xs = boxes[a_][2] + np.arange(shapes[a_][1]) * grid
             iy = np.nonzero((ys >= B[0]) & (ys < B[1]))[0]
             jx = np.nonzero((xs >= B[2]) & (xs < B[3]))[0]
             if iy.size == 0 or jx.size == 0:
                 continue
             YY, XX = np.meshgrid(ys[iy] - B[0], xs[jx] - B[2], indexing="ij")
-            wb = _crop(weights[b], boxes[b], B)[YY, XX]
-            acc[a][np.ix_(iy, jx)] += sign * wb[..., None] * S[YY, XX]
-            touched[a] = True
+            wb = _crop(weights[b_], boxes[b_], B)[YY, XX]
+            targets.append((a_, iy, jx, YY, XX, (sign * wb)[..., None].astype(np.float32)))
+            touched[a_] = True
+        for b0, b1 in chunks:
+            a, c, ok = chunk(b0, b1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                r = np.where(ok, np.log(np.where(ok, a, 1.0)) - np.log(np.where(ok, c, 1.0)), 0.0)
+            S = robust_smooth(r, ok, guide, sigma, strong=strong)
+            for a_, iy, jx, YY, XX, sw in targets:
+                acc[a_][iy[:, None], jx[None, :], b0:b1] += sw * S[YY, XX]
     grids = [quantize(acc[t]) if touched[t] else None for t in range(len(boxes))]
     return BlendMaps(grids=grids, origins=[(int(b[0]), int(b[2])) for b in boxes], grid=grid,
                      sigma=sigma, n_bands=int(n_bands))

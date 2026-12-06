@@ -131,3 +131,16 @@ def test_enviloader_release_drops_the_mapping_and_keeps_the_data(tmp_path):
     assert ld.cube(1) is not old[1]
     for i in range(2):
         np.testing.assert_array_equal(np.asarray(ld.cube(i)), cubes[i])
+
+
+def test_imageloader_release_evicts_the_cached_tiles(tmp_path):
+    rng = np.random.default_rng(4)
+    for i in range(2):
+        _write_png(tmp_path / f"t{i}.png", rng.integers(0, 255, (12, 16, 3), dtype=np.uint8))
+    ld = modality.make_loader(tmp_path)
+    first = [ld.cube(i) for i in range(2)]
+    ld.release(0)
+    assert ld.cube(0) is not first[0] and ld.cube(1) is first[1]
+    ld.release()
+    assert ld.cube(1) is not first[1]
+    np.testing.assert_array_equal(ld.cube(0), first[0])

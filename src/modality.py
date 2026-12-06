@@ -193,6 +193,14 @@ class ImageLoader:
             self._cache.pop(self._lru.pop(0), None)
         return cube
 
+    def release(self, i=None):
+        """Drop tile i (every tile when i is None) from the decode cache; a later
+        cube(i) decodes it again."""
+        for j in list(self._cache) if i is None else [i]:
+            self._cache.pop(j, None)
+            if j in self._lru:
+                self._lru.remove(j)
+
     wavelengths = None                           # photographic: no spectral axis
 
     def _gray_full(self, i):

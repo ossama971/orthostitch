@@ -363,3 +363,22 @@ def test_blend_releases_each_tile_right_after_reading_it(stitched_patchy_hsi_run
     monkeypatch.setattr(ctx.loader, "release", release)
     compute_blend(ctx, patchy[0])
     assert reads and released == reads
+
+
+def test_sampling_holds_at_most_two_tiles_pages(stitched_patchy_hsi_run, monkeypatch):
+    """Sampling lets each pair's tiles go before the next pair (peak memory)."""
+    ctx = load_run(stitched_patchy_hsi_run)
+    held = set()
+    real_cube, real_release = ctx.loader.cube, ctx.loader.release
+
+    def cube(t):
+        held.add(t)
+        assert len(held) <= 2, held
+        return real_cube(t)
+
+    def release(i=None):
+        held.clear() if i is None else held.discard(i)
+        return real_release(i)
+    monkeypatch.setattr(ctx.loader, "cube", cube)
+    monkeypatch.setattr(ctx.loader, "release", release)
+    assert photometric.sample_overlaps(ctx).n > 0

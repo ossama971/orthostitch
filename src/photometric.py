@@ -179,6 +179,8 @@ def sample_overlaps(ctx, offset=0, flat_only=True):
     parts = []
     for i, j in itertools.combinations(range(len(ctx.loader.names)), 2):
         p = _pair_blocks(ctx, i, j, offset, flat_only, reg, bright)
+        ctx.loader.release(i)                      # at most one pair's pages in memory
+        ctx.loader.release(j)
         if p is not None:
             parts.append(p)
     nb = ctx.loader.n_bands
@@ -559,10 +561,13 @@ def tile_values(ctx, model, t, box):
     sx = ix[sy0 - by0:sy1 - by0, sx0 - bx0:sx1 - bx0]
     sy = iy[sy0 - by0:sy1 - by0, sx0 - bx0:sx1 - bx0]
     inside = (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
-    if inside.any():
-        vals = np.asarray(ctx.loader.cube(t)[sy[inside], :, sx[inside]])
-        region = out[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
-        region[inside] = correct_pixels(model, vals, t, sx[inside], sy[inside])
+    ry, rx = np.nonzero(inside)
+    region = out[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+    cube = ctx.loader.cube(t)
+    for s in range(0, ry.size, CHUNK):
+        py, px = ry[s:s + CHUNK], rx[s:s + CHUNK]
+        src_x, src_y = sx[py, px], sy[py, px]
+        region[py, px] = correct_pixels(model, np.asarray(cube[src_y, :, src_x]), t, src_x, src_y)
     return out
 
 
