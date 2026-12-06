@@ -1163,3 +1163,66 @@ git commit -m "feat(photometric): version 3 command: scan-line gains, blending, 
 git add README.md docs/specs/2026-12-03-photometric-design.md
 git commit -m "docs(photometric): blending and scan-line gains in the README"
 ```
+
+---
+
+### Task 6a: Engineering pass (added 2026-12-06 after the Task 6 stop)
+
+The user chose to make the blend cheaper and to revise two acceptance checks, then
+re-measure ("Do engineering pass", option A of the stop report). The algorithm, the
+spec's checks for seams, spectra, plane, zero-outside, M8 and cost, and their thresholds
+are unchanged.
+
+**Profile (Pedro, σ = 8):**
+- **Time:** 139 of 163 s went to full-resolution float64 Gaussian filtering. The 4σ
+  fallback ran on every pair.
+- **Memory:**
+  - mapped tile pages stayed resident (+2.4 GB after sampling);
+  - the write held the whole mosaic plus copies, in 1 M-pixel float64 batches.
+- **Sidecar:** a few spectral components are not enough. 16 components still leave
+  errors of 0.3–1.4 log units at some nodes (dark, noisy bands).
+
+**Files:** `src/photometric_blend.py`, `src/photometric.py`, `src/modality.py`,
+`src/envi_io.py`; tests in `tests/test_photometric_blend.py`,
+`tests/test_photometric_apply.py`, `tests/test_modality.py`.
+
+- [ ] **Step 1: Release mapped tile pages.** `EnviLoader.release(i=None)` re-opens the
+  memory map of tile i (all tiles if None), so its pages leave the process; the data read
+  afterwards is unchanged. `run` calls it after sampling; `compute_blend` calls it after
+  each pair.
+- [ ] **Step 2: Streamed write.**
+  - `write_corrected` writes the corrected mosaic in blocks of `WRITE_ROWS` file rows.
+  - Each block is read from the lossless file with plain reads (no memory map), un-rotated,
+    corrected, rotated back and appended. The preview comes from the three RGB bands
+    gathered along the way.
+  - `envi_io.write_bil_header` writes the header for a file written this way.
+  - Test: with small blocks, rotation 0–3 gives byte-identical files, and the peak traced
+    allocation stays below a quarter of the mosaic's size.
+- [ ] **Step 3: Coarse-grid robust smoothing.**
+  - `robust_smooth` bins the weighted ratios and weights over `bin = grid_for(σ)` px and
+    smooths the bins with σ_b = √(σ² − bin²/4)/bin (binning and bilinear read-back add
+    about bin²/4). The fallback runs on the same bins.
+  - Pixel residuals for the outlier round come from bilinear interpolation of the coarse
+    result. float32 throughout. The same function and return value.
+  - Tests: the existing behaviour tests, plus no Gaussian filtering at full resolution.
+- [ ] **Step 4: Compact sidecar.**
+  - Blend offsets are integer multiples of `BLEND_QUANTUM = 2**-12` log units (0.024 %),
+    clipped to the int16 range. `blend_grids` returns maps already on that lattice, so what
+    is stored is what is applied.
+  - `save` writes int16 plane-predictor residuals (wrap-around) with zlib, and refuses grids
+    off the lattice. `load` inverts them exactly.
+  - Tests: lattice, exact round trip, size below a quarter of float32, off-lattice refusal.
+- [ ] **Step 5: Re-measure** (Task 6 Steps 2–4 again on the same copies), with two checks
+  of Step 3 replaced (user-approved):
+  - **Halo → fringe index.** For each strong-edge pixel p (as before), gradient direction n,
+    and side s = ±1:
+    - near_s = the mean of ō over d = 1..⌈σ⌉ along s·n;
+    - far_s = the mean over d = 2⌈σ⌉..3⌈σ⌉;
+    - all points have the same owner as p.
+
+    f(p) = max_s |near_s − far_s|. The reference is the same f at random blend-zone pixels
+    ≥ 3σ from strong edges, with random directions. Pass: p95 at edges ≤ p95 elsewhere +
+    0.01. The old index stays in the table for reference.
+  - **Detail → log-domain.** Σ|∇² log v|² of blended / gains-only at 650 nm, over the blend
+    zone minus seams, using pixels whose 3×3 neighbourhood is above FLOOR. Pass within
+    [0.95, 1.05]. The linear ratio stays in the table for reference.
