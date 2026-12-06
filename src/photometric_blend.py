@@ -85,29 +85,59 @@ def _gradient(guide):
     return np.hypot(gy, gx)
 
 
+def _bin_sums(a, k):
+    """Sums of (h, w, ...) `a` over k x k pixel bins (zero-padded to whole bins)."""
+    h, w = a.shape[:2]
+    ny, nx = -(-h // k), -(-w // k)
+    a = np.pad(a, [(0, ny * k - h), (0, nx * k - w)] + [(0, 0)] * (a.ndim - 2))
+    return a.reshape(ny, k, nx, k, *a.shape[2:]).sum(axis=(1, 3))
+
+
+def _read_back(c, k, h, w):
+    """Bilinear interpolation of bin-centre values c (ny, nx, nb) at the h x w
+    pixels of the binned area (clamped beyond the outer bin centres)."""
+    def axis(n_pix, n_bins):
+        pos = (np.arange(n_pix) - (k - 1) / 2.0) / k
+        i0 = np.clip(np.floor(pos).astype(int), 0, max(n_bins - 2, 0))
+        f = np.clip(pos - i0, 0.0, 1.0) if n_bins > 1 else np.zeros(n_pix)
+        return i0, np.minimum(i0 + 1, n_bins - 1), f.astype(np.float32)
+    iy0, iy1, fy = axis(h, c.shape[0])
+    ix0, ix1, fx = axis(w, c.shape[1])
+    cy = c[iy0] * (1 - fy)[:, None, None] + c[iy1] * fy[:, None, None]
+    return cy[:, ix0] * (1 - fx)[None, :, None] + cy[:, ix1] * fx[None, :, None]
+
+
 def robust_smooth(r, valid, guide, sigma):
-    """Smooth field (hb, wb, nb) of the log ratios r, finite everywhere.
+    """Smooth field (hb, wb, nb) float32 of the log ratios r, finite everywhere.
 
     Normalised Gaussian convolution of the valid entries, with no weight for
     pixels at strong edges of `guide` (where 0.5-2 px misregistrations make
     spikes) and, in a second round, for outliers. Where the support is thin
-    the scale grows by FALLBACK_SCALE; without any support the result is 0."""
+    the scale grows by FALLBACK_SCALE; without any support the result is 0.
+    The convolution runs on bins of grid_for(sigma) px (weighted sums per bin,
+    Gaussian narrowed by the binning and the bilinear read-back), which keeps
+    its cost small at every scale; the edge and outlier weights stay per pixel."""
     valid = np.asarray(valid, bool)
-    r = np.where(valid, np.asarray(r, np.float64), 0.0)
-    m = valid.astype(np.float64)
+    r = np.where(valid, np.asarray(r, np.float32), np.float32(0.0))
+    m = valid.astype(np.float32)
     with np.errstate(invalid="ignore"):
         grad = _gradient(np.asarray(guide, np.float64))
     ok = valid.any(axis=2) & np.isfinite(grad)
     if ok.any():
         edge = max(float(np.quantile(grad[ok], EDGE_QUANTILE)), EDGE_MIN_GRADIENT)
         m[ok & (grad > edge)] = 0.0
+    k = grid_for(sigma)
+    h, w = r.shape[:2]
 
     def smooth(mask, s):
-        den = _gauss(mask, s)
-        return _gauss(mask * r, s) / np.maximum(den, 1e-12), den
+        """Bin-centre (value, support) of the normalised convolution at scale s px."""
+        sb = np.sqrt(max(s * s - k * k / 4.0, 0.0)) / k
+        den = _gauss(_bin_sums(mask, k) / np.float32(k * k), sb)
+        num = _gauss(_bin_sums(mask * r, k) / np.float32(k * k), sb)
+        return num / np.maximum(den, np.float32(1e-12)), den
 
     S, _ = smooth(m, sigma)
-    res = np.abs(r - S)
+    res = np.abs(r - _read_back(S, k, h, w))
     for b in range(r.shape[2]):
         mb = m[..., b] > 0
         if mb.any():
@@ -117,8 +147,8 @@ def robust_smooth(r, valid, guide, sigma):
     thin = den < MIN_SUPPORT
     if thin.any():
         S2, den2 = smooth(m, sigma * FALLBACK_SCALE)
-        S = np.where(thin, np.where(den2 >= MIN_SUPPORT, S2, 0.0), S)
-    return S
+        S = np.where(thin, np.where(den2 >= MIN_SUPPORT, S2, np.float32(0.0)), S)
+    return _read_back(S, k, h, w)
 
 
 @dataclass
@@ -194,13 +224,13 @@ def blend_grids(values, footprints, boxes, canvas_shape, n_bands, floor, sigma=N
     """Blend maps of every tile (design §4.3).
 
     values(t, box): tile t's gains-corrected values on canvas box (y0, y1, x0, x1),
-    (hb, wb, n_bands) float64, NaN outside its footprint. footprints[t]: bool array
-    over boxes[t]. sigma None: the module's BLEND_SIGMA, read at call time."""
+    (hb, wb, n_bands), NaN outside its footprint (used as float32). footprints[t]:
+    bool array over boxes[t]. sigma None: the module's BLEND_SIGMA, read at call time."""
     sigma = float(BLEND_SIGMA if sigma is None else sigma)
     grid = grid_for(sigma)
     weights = feather_weights(footprints, boxes, canvas_shape)
     shapes = [((y1 - y0 - 1) // grid + 2, (x1 - x0 - 1) // grid + 2) for y0, y1, x0, x1 in boxes]
-    acc = [np.zeros(s + (int(n_bands),)) for s in shapes]
+    acc = [np.zeros(s + (int(n_bands),), np.float32) for s in shapes]
     touched = [False] * len(boxes)
     for t, u in itertools.combinations(range(len(boxes)), 2):
         B = _intersect(boxes[t], boxes[u])
@@ -209,7 +239,7 @@ def blend_grids(values, footprints, boxes, canvas_shape, n_bands, floor, sigma=N
         both = _crop(footprints[t], boxes[t], B) & _crop(footprints[u], boxes[u], B)
         if not both.any():
             continue
-        vt, vu = np.asarray(values(t, B), np.float64), np.asarray(values(u, B), np.float64)
+        vt, vu = np.asarray(values(t, B), np.float32), np.asarray(values(u, B), np.float32)
         with np.errstate(invalid="ignore", divide="ignore"):
             valid = np.isfinite(vt) & np.isfinite(vu) & (vt > floor) & (vu > floor)
             r = np.where(valid, np.log(np.where(valid, vt, 1.0)) - np.log(np.where(valid, vu, 1.0)),

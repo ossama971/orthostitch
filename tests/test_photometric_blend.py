@@ -89,6 +89,26 @@ def test_robust_smoothing_ignores_a_misaligned_edge():
     assert np.abs(plain - truth)[inner].max() > 0.05      # a plain blend would leave a halo
 
 
+def test_robust_smoothing_filters_only_the_coarse_grid(monkeypatch):
+    """Cost: the Gaussian runs on bins of grid_for(sigma) px, never on full-resolution
+    arrays (at full resolution the wide fallback took most of the blend's time)."""
+    import photometric_blend as pb
+    seen = []
+    real = pb._gauss
+
+    def spy(a, s):
+        seen.append(a.shape[0] * a.shape[1])
+        return real(a, s)
+    monkeypatch.setattr(pb, "_gauss", spy)
+    a, b = _images(shift=2)
+    va, vb = a[:, 120:180], b[:, 120:180]
+    r = np.log(va) - np.log(vb)
+    va[40:80, 10:50] = np.nan                               # a wide hole: the fallback runs
+    valid = np.isfinite(va) & np.isfinite(vb)
+    robust_smooth(np.where(valid, r, 0.0), valid, np.log((va + vb).mean(axis=2) / 2), 8.0)
+    assert len(seen) == 6 and max(seen) <= r.shape[0] * r.shape[1] / 4
+
+
 def test_blend_makes_the_seam_continuous():
     images = _images()
     maps = _blend(images)

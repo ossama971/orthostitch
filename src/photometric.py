@@ -546,13 +546,13 @@ def corrected_paths(out_dir, name):
 
 
 def tile_values(ctx, model, t, box):
-    """Tile t's gains-corrected values (hb, wb, bands) float64 on canvas box
+    """Tile t's gains-corrected values (hb, wb, bands) float32 on canvas box
     (y0, y1, x0, x1), read at exactly the stitch's rounded source pixels;
     NaN where the tile does not cover the canvas."""
     by0, by1, bx0, bx1, ix, iy = ctx.tile_maps[t]
     y0, y1, x0, x1 = box
     h, w = ctx.loader.shape
-    out = np.full((y1 - y0, x1 - x0, ctx.loader.n_bands), np.nan)
+    out = np.full((y1 - y0, x1 - x0, ctx.loader.n_bands), np.nan, np.float32)
     sy0, sy1, sx0, sx1 = max(y0, by0), min(y1, by1), max(x0, bx0), min(x1, bx1)
     if sy1 <= sy0 or sx1 <= sx0:
         return out
