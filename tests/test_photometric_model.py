@@ -108,3 +108,71 @@ def test_gauge_mean_is_zero_with_linear_terms():
     x, y = xs.ravel().astype(float), ys.ravel().astype(float)
     mean = (g.log_gain(0, x, y).mean(0) + g.log_gain(1, x, y).mean(0)) / 2
     assert np.all(np.abs(mean) < 1e-9)
+
+
+# --- scan-line term (version 3) -----------------------------------------------------
+from dataclasses import replace  # noqa: E402
+
+from photometric_model import line_interp, line_nodes  # noqa: E402
+
+
+def _with_lines(m, lines, form="flat"):
+    return replace(m, lines=np.asarray(lines, float), line_bin=8, line_form=form)
+
+
+def test_line_nodes_cover_the_sensor_rows():
+    n = line_nodes(512, 8)
+    assert n.size == 65 and n[0] == 0 and n[-1] >= 511 and np.all(np.diff(n) == 8)
+    i0, f = line_interp([0.0, 13.0, 511.0], 65, 8)
+    np.testing.assert_array_equal(i0, [0, 1, 63])
+    np.testing.assert_allclose(f, [0.0, 0.625, 0.875])
+
+
+def test_line_term_is_added_along_the_rows():
+    m = _model([[1.0, .5, .2], [0.0, 1.0, -1.0]], [[.1, 0], [-.1, 0]], [[0, 0, 0], [0, 0, 0]])
+    lines = np.zeros((2, 65))
+    lines[1] = 0.01 * np.arange(65)                       # linear in y: interpolation is exact
+    x, y = np.array([3.0, 400.0]), np.array([13.0, 500.0])
+    want = 0.01 * y / 8
+    flat = _with_lines(m, lines)
+    np.testing.assert_allclose(flat.log_gain(1, x, y) - m.log_gain(1, x, y),
+                               np.outer(want, np.ones(3)), atol=1e-12)
+    np.testing.assert_allclose(flat.log_gain(0, x, y), m.log_gain(0, x, y), atol=1e-12)
+    s1 = _with_lines(m, lines, "shape1")
+    np.testing.assert_allclose(s1.log_gain(1, x, y) - m.log_gain(1, x, y),
+                               np.outer(want, m.shapes[0]), atol=1e-12)
+
+
+def test_line_gains_round_trip():
+    m = _model([[1.0, .5], [0.0, 1.0]], [[.1, 0], [-.1, 0]], [[0, 0, 0], [0, 0, 0]])
+    m = _with_lines(m, np.random.default_rng(4).normal(0, .02, (2, 65)), "shape1")
+    d = json.loads(json.dumps(m.to_dict()))
+    lg = d["line_gains"]
+    assert lg["axis"] == "sensor_y" and lg["bin_lines"] == 8 and lg["form"] == "shape1"
+    assert set(lg["profiles"]) == {"t0", "t1"}
+    back = PhotometricModel.from_dict(d)
+    np.testing.assert_array_equal(back.lines, m.lines)
+    assert (back.line_bin, back.line_form) == (8, "shape1")
+
+
+def test_block_without_line_profiles_reads_as_no_line_term():
+    m = _model([[1.0, .5], [0.0, 1.0]], [[.1, 0], [-.1, 0]], [[0, 0, 0], [0, 0, 0]])
+    d = m.to_dict()
+    assert "line_gains" not in d
+    assert PhotometricModel.from_dict(d).lines is None
+    d["line_gains"] = {"kept": False}                   # a v3 block whose line term was dropped
+    assert PhotometricModel.from_dict(d).lines is None
+
+
+def test_gain_range_sees_a_single_flickering_line():
+    m = _model([[1.0], [0.0]], [[0, 0], [0, 0]], [[0, 0, 0], [0, 0, 0]])
+    lines = np.zeros((2, 65))
+    lines[0, 4] = math.log(4.0)                         # row 32: between the 9 x 9 grid rows
+    lo, hi = gain_range(_with_lines(m, lines), H, W)
+    assert hi == pytest.approx(4.0, rel=1e-12)
+
+
+def test_normalize_gauge_keeps_the_line_term():
+    m = _model([[1.0, .5], [0.0, 1.0]], [[.1, 0], [-.1, 0]], [[0, 0, 0], [0, 0, 0]])
+    g = normalize_gauge(_with_lines(m, np.zeros((2, 65))), H, W)
+    assert g.lines is not None and (g.line_bin, g.line_form) == (8, "flat")
