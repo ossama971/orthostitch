@@ -7,6 +7,7 @@ import pytest
 
 import envi_io
 import evaluate
+import photometric
 from eval_context import load_run
 from photometric_model import PhotometricModel
 
@@ -56,7 +57,8 @@ def test_footprint_detects_tamper(tmp_path, corrected_photo_hsi_run):
     run = _copy(corrected_photo_hsi_run, tmp_path)
     ctx = load_run(run)
     model = PhotometricModel.from_dict(ctx.report["photometric"])
-    assert footprint(ctx, model)["violations"] == 0
+    blend = photometric.load_blend(run, "HSI", ctx.report["photometric"])
+    assert footprint(ctx, model, blend)["violations"] == 0
     ys, xs = np.nonzero(ctx.label_post() >= 0)
     y, x = int(ys[len(ys) // 3]), int(xs[len(xs) // 3])
     path = run / "HSI_pano_photocorr.bil"
@@ -66,7 +68,7 @@ def test_footprint_detects_tamper(tmp_path, corrected_photo_hsi_run):
     mm[y, 2, x] *= np.float32(1.01)
     mm.flush()
     del mm
-    fp = footprint(load_run(run), model)
+    fp = footprint(load_run(run), model, blend)
     assert fp["violations"] == 1 and fp["max_rel_err"] == pytest.approx(0.01, rel=1e-3)
 
 

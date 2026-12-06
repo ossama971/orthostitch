@@ -76,13 +76,15 @@ LINE_SMOOTH = 0.05         # second-difference smoothing, relative to the data w
 LINE_RIDGE = 1e-3          # ridge, relative: rows no overlap sees stay at 0
 LINE_MIN_GAIN = 0.05       # keep the profiles only if held-out mismatch drops >= 5 % (relative)
 
-MODEL_VERSION = 2          # 1 (until 2026-12-05): no linear camera terms
-MODEL_NAME = "camera-field (linear + quadric) + tile-gain, 2 spectral shapes"
-FORMULA = ("corrected = captured * exp(-sum_k (a[t][k] + c[k]·[u, v, u², uv, v²]) "
-           "* s[k][band])")
+MODEL_VERSION = 3          # 1 (to 2026-12-05): no linear camera terms; 2 (to 2026-12-06):
+#                            no scan-line gains, no blending
+MODEL_NAME = "camera-field (linear + quadric) + tile-gain + scan-line gains, 2 spectral shapes"
+FORMULA = ("corrected = captured * exp(-(sum_k (a[t][k] + c[k]·[u, v, u², uv, v²]) "
+           "* s[k][band] + l[t](y) * sigma[band]) - o[t](p)[band])")
 GAUGE = ("geometric mean of G over tiles and sensor = 1 per band; tile gains have no "
          "linear trend across the mosaic (overlaps cannot separate it from the linear "
-         "camera terms, which carry it)")
+         "camera terms, which carry it); scan-line profiles have zero mean and zero slope "
+         "per tile")
 NO_QUADRIC = "no_camera_quadric"
 PHOTO_ONLY = "photometric correction is implemented for hyperspectral (ENVI) runs only"
 
@@ -699,9 +701,11 @@ def _constants():
     """The sampling, fit and guard constants this correction was made with."""
     names = ("BLOCK", "MARGIN", "BRIGHT", "FLOOR", "FLAT_KEEP", "MAX_BLOCKS_PER_PAIR",
              "OUTLIER_FRAC", "CV_CELL", "N_SHAPES", "GAIN_RANGE", "MIN_PAIRS", "MIN_BLOCKS",
-             "FIELD_MIN_CONDITION", "TILT_MIN_SPREAD")
+             "FIELD_MIN_CONDITION", "TILT_MIN_SPREAD", "LINE_BIN", "LINE_SMOOTH", "LINE_RIDGE",
+             "LINE_MIN_GAIN")
     g = globals()
-    return {n: list(g[n]) if isinstance(g[n], tuple) else g[n] for n in names}
+    out = {n: list(g[n]) if isinstance(g[n], tuple) else g[n] for n in names}
+    return {**out, **photometric_blend.constants()}
 
 
 def _write_block(out_dir, block):
@@ -722,11 +726,12 @@ def _deg(v):
     return "n/a" if v is None else f"{v:.2f}°"
 
 
-def run(out_dir, tiles_dir=None, ortho_path=None, status=None):
+def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
     """Correct a finished hyperspectral run; returns the stored block.
 
     Each step is printed as it starts; status(msg), if given, is called with it
-    too (the stitch passes it to the GUI's progress bar).
+    too (the stitch passes it to the GUI's progress bar). blend: fade the tiles'
+    smooth differences across the overlaps (False: the gains-only correction).
     Raises PhotometricRefused (nothing written) or eval_context.RunError."""
     t0 = time.time()
 
@@ -778,12 +783,39 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None):
         raise PhotometricRefused("correction would not improve held-out consistency ("
                                  f"{_pct(cv['before']['robust_sigma']['all'])} -> "
                                  f"{_pct(cv['after']['robust_sigma']['all'])})")
+    step("fitting scan-line gains")
+    cv_lines = {f: cross_validate(samples, h, w, tiles, wl, use_field=fallback is None,
+                                  floor=floor, lines=f) for f in LINE_FORMS}
+    form = choose_line_term(cv, cv_lines)
+    lines_info = {"kept": False, "form": None, "bin_lines": LINE_BIN,
+                  "heldout_all_without": cv["after"]["robust_sigma"]["all"],
+                  "heldout_all_with": {f: c["after"]["robust_sigma"]["all"]
+                                       for f, c in cv_lines.items()}}
+    if form is not None:
+        lined = with_line_gains(model, fit_line_gains(samples, model, h, floor=floor, form=form),
+                                form)
+        if plausible(lined, h, w):
+            model, cv = lined, cv_lines[form]
+            lines_info.update(kept=True, form=form)
+        else:
+            notes.append("scan-line gains gave implausible gains; not used")
+    maps, blend_error = None, None
+    if blend:
+        step("blending the overlaps")
+        try:
+            maps = compute_blend(ctx, model)
+        except Exception as e:                     # the gains-only correction is still valid
+            blend_error = f"{type(e).__name__}: {e}"
+            notes.append(f"blending failed ({blend_error}); wrote the gains-only correction")
     step("writing the corrected mosaic")
-    files = write_corrected(ctx, model)
+    files = write_corrected(ctx, model, maps)
     warnings = notes + [f"tile {n} has no usable overlap; gain left at the average"
                         for n in info["unlinked_tiles"]]
+    model_dict = model.to_dict()
     block = {"model": MODEL_NAME, "version": MODEL_VERSION, "run_fingerprint": ctx.fingerprint,
-             "formula": FORMULA, "gauge": GAUGE, **model.to_dict(), "files": files,
+             "formula": FORMULA, "gauge": GAUGE, **model_dict, "files": files,
+             "line_gains": {**model_dict.get("line_gains", {}), **lines_info},
+             "blend": blend_record(maps, files, blend_error),
              "fallback_used": fallback, "warnings": warnings,
              "diagnostics": {"cv": cv, "n_pairs": n_pairs, "n_blocks": samples.n,
                              "shape_energy": info["shape_energy"],
@@ -797,11 +829,22 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None):
           f"{_pct(a['robust_sigma']['all'])}")
     print(f"  inter-tile spectral angle {_deg(b['sam_median_deg'])} -> "
           f"{_deg(a['sam_median_deg'])} (median)")
+    if lines_info["kept"]:
+        print(f"  scan-line gains: used ({lines_info['form']}), held-out "
+              f"{_pct(lines_info['heldout_all_without'])} -> "
+              f"{_pct(lines_info['heldout_all_with'][lines_info['form']])}")
+    else:
+        tried = [v for v in lines_info["heldout_all_with"].values() if v is not None]
+        print(f"  scan-line gains: not used (held-out {_pct(lines_info['heldout_all_without'])} "
+              f"-> {_pct(min(tried) if tried else None)} at best)")
+    if maps is not None:
+        print(f"  blended the overlaps (sigma {maps.sigma:g} px)")
     if fallback:
         print(f"  fallback: {fallback}")
     for msg in warnings:
         print(f"  warning: {msg}")
-    print(f"  wrote {files['mosaic']} and {files['preview']} (lossless mosaic unchanged)")
+    written = [files["mosaic"], files["preview"]] + ([files["blend"]] if "blend" in files else [])
+    print(f"  wrote {', '.join(written)} (lossless mosaic unchanged)")
     return block
 
 
@@ -812,9 +855,11 @@ def main(argv=None):
     ap.add_argument("--run", required=True, help="stitch output folder (contains placement.json)")
     ap.add_argument("--tiles", help="tiles folder (overrides the run's provenance)")
     ap.add_argument("--ortho", help="ortho image (overrides the run's provenance)")
+    ap.add_argument("--no-blend", action="store_true",
+                    help="write the gains-only correction (no fading across the overlaps)")
     args = ap.parse_args(argv)
     try:
-        run(args.run, args.tiles, args.ortho)
+        run(args.run, args.tiles, args.ortho, blend=not args.no_blend)
         return 0
     except (RunError, PhotometricRefused) as e:
         print(f"error: {e}", file=sys.stderr)

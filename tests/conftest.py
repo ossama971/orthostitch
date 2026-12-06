@@ -98,6 +98,11 @@ def truth_log_gain(t, x, y):
 PATCH_TRUTH = {"sigma_px": 40.0, "std": 0.12, "tilts": [0.5, -0.5, 0.3, -0.3], "seed": 7}
 
 
+# scan-line flicker on one tile (what version 3's line term has to find): a log
+# gain amplitude * sin(2 pi row / period_lines) along that tile's sensor rows
+FLICKER_TRUTH = {"tile": 1, "amplitude": 0.06, "period_lines": 64}
+
+
 def _patch_log_gain(p, t):
     """(TILE_H, TILE_W, n_bands) log multiplier PATCH_TRUTH-like dict p puts on tile t."""
     from scipy.ndimage import gaussian_filter
@@ -109,7 +114,7 @@ def _patch_log_gain(p, t):
     return f[..., None] * tilt[None, None, :]
 
 
-def write_hsi_fixture(root, gains=None, photometric=None, patches=None):
+def write_hsi_fixture(root, gains=None, photometric=None, patches=None, flicker=None):
     """The same 2x2 crops as 6-band float32 ENVI BIL cubes (+ RGB scene ortho).
 
     Bands: R, G, B, (R+G)/2, 0.7*B, mean, in [0, 1], with seeded noise
@@ -119,6 +124,8 @@ def write_hsi_fixture(root, gains=None, photometric=None, patches=None):
     exp(log gain) over its full pixel grid before writing.
     patches: a PATCH_TRUTH-like dict; each tile is then multiplied by its
     smooth patchy exp(log multiplier).
+    flicker: a FLICKER_TRUTH-like dict; that tile is then multiplied by its
+    scan-line flicker along the rows.
     Returns (tiles_dir, ortho_path)."""
     import envi_io
     scene = _scene()
@@ -142,6 +149,10 @@ def write_hsi_fixture(root, gains=None, photometric=None, patches=None):
         if patches:
             pg = _patch_log_gain(patches, t)                     # (TILE_H, TILE_W, bands)
             tile = (tile * np.exp(pg).transpose(0, 2, 1)).astype(np.float32)
+        if flicker and t == flicker["tile"]:
+            rows = np.arange(TILE_H, dtype=float)
+            fl = flicker["amplitude"] * np.sin(2 * np.pi * rows / flicker["period_lines"])
+            tile = (tile * np.exp(fl)[:, None, None]).astype(np.float32)
         envi_io.write_bil(tiles_dir / f"{name}.bil", tile, hdr, "synthetic test tile")
     ortho_path = root / "ortho.png"
     cv2.imwrite(str(ortho_path), cv2.cvtColor(scene, cv2.COLOR_RGB2BGR))
@@ -191,6 +202,18 @@ def stitched_patchy_hsi_run(tmp_path_factory):
     import stitcher
     root = tmp_path_factory.mktemp("patchy_hsi_run")
     tiles_dir, ortho_path = write_hsi_fixture(root, photometric=PHOTO_TRUTH, patches=PATCH_TRUTH)
+    out = root / "out"
+    stitcher.stitch(str(tiles_dir), str(ortho_path), str(out), "HSI", params=SYNTH_PARAMS)
+    return out
+
+
+@pytest.fixture(scope="session")
+def stitched_flicker_hsi_run(tmp_path_factory):
+    """The HSI fixture corrupted with PHOTO_TRUTH and FLICKER_TRUTH, stitched without
+    correction (output prefix HSI). Shared: copy it before modifying anything inside."""
+    import stitcher
+    root = tmp_path_factory.mktemp("flicker_hsi_run")
+    tiles_dir, ortho_path = write_hsi_fixture(root, photometric=PHOTO_TRUTH, flicker=FLICKER_TRUTH)
     out = root / "out"
     stitcher.stitch(str(tiles_dir), str(ortho_path), str(out), "HSI", params=SYNTH_PARAMS)
     return out

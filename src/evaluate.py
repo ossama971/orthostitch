@@ -143,7 +143,9 @@ def _photometric_metrics(ctx):
     try:
         model = PhotometricModel.from_dict(block)
         corrected = consistency(ctx, model, samples=samples)
-        m5c, m8 = seam_visibility(ctx, pano=ctx.pano_photocorr()), footprint(ctx, model)
+        from photometric import load_blend
+        blend = load_blend(ctx.out_dir, ctx.name, block)
+        m5c, m8 = seam_visibility(ctx, pano=ctx.pano_photocorr()), footprint(ctx, model, blend)
     except Exception as e:                 # a damaged correction must not sink the evaluation
         print(f"  warning: corrected mosaic ignored: {type(e).__name__}: {e}")
         return None, m7, None, None

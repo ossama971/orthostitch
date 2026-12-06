@@ -1,3 +1,4 @@
+import itertools
 import json
 import shutil
 
@@ -12,7 +13,7 @@ from tests.conftest import TILE_H, TILE_W
 BLOCK_KEYS = {"model", "version", "run_fingerprint", "formula", "gauge", "tiles", "wavelengths",
               "spectral_shapes", "tile_amplitudes", "camera_field", "normalisation", "files",
               "fallback_used", "warnings", "diagnostics", "date", "orthostitch_version",
-              "constants"}
+              "constants", "line_gains", "blend"}
 DIAG_KEYS = {"cv", "n_pairs", "n_blocks", "shape_energy", "seconds", "field_conditioning"}
 
 
@@ -40,11 +41,15 @@ def test_cli_corrects_run(tmp_path, stitched_photo_hsi_run, capsys):
     assert cv["after"]["robust_sigma"]["all"] < cv["before"]["robust_sigma"]["all"]
     assert block["fallback_used"] is None and block["warnings"] == []
     assert block["files"] == {"mosaic": "HSI_pano_photocorr.bil",
-                              "preview": "HSI_pano_photocorr_rgb.png"}
+                              "preview": "HSI_pano_photocorr_rgb.png",
+                              "blend": "HSI_pano_photocorr_blend.npz"}
+    assert block["version"] == 3 and block["blend"]["applied"] is True
+    assert block["line_gains"]["kept"] is False
     assert photometric.valid_corrected_preview(run, "HSI") == run / "HSI_pano_photocorr_rgb.png"
     c = block["constants"]
     assert c["GAIN_RANGE"] == pytest.approx([1 / 3, 3.0]) and c["N_SHAPES"] == 2
     assert c["BLOCK"] == 8 and c["FLOOR"] == 0.004 and c["MIN_BLOCKS"] == 200
+    assert c["BLEND_SIGMA"] == 8.0 and c["LINE_BIN"] == 8
     out = capsys.readouterr().out
     assert "held-out mismatch" in out and "inter-tile spectral angle" in out
 
@@ -92,7 +97,7 @@ def test_too_little_data_refused(tmp_path, stitched_photo_hsi_run, monkeypatch, 
 
 def test_fallback_then_refusal(tmp_path, stitched_photo_hsi_run, monkeypatch, capsys):
     run = _copy(stitched_photo_hsi_run, tmp_path)
-    answers = iter([False, True])
+    answers = itertools.chain([False], itertools.repeat(True))   # later checks pass
     monkeypatch.setattr(photometric, "plausible", lambda m, h, w: next(answers))
     block = photometric.run(run)
     assert block["fallback_used"] == photometric.NO_QUADRIC
@@ -302,10 +307,92 @@ def test_stitch_reports_correction_and_evaluation_as_stages(tmp_path, capsys):
     assert [i for i, _, _ in calls] == sorted(i for i, _, _ in calls)
     photo = [m for i, _, m in calls if i == 7]
     assert len(photo) >= 5 and all(m.startswith("photometric correction") for m in photo)
-    for step in ("sampling", "fitting", "cross-validating", "writing"):
+    for step in ("sampling", "fitting", "cross-validating", "scan-line", "blending", "writing"):
         assert any(step in m for m in photo), step
     assert [m for i, _, m in calls if i == 8] == ["evaluation"]
     out = capsys.readouterr().out
     assert "[7/8] photometric correction" in out and "[8/8] evaluation" in out
     assert out.index("sampling tile overlaps") < out.index("held-out mismatch")
     assert out.index("writing the corrected mosaic") < out.index("wrote HSI_pano_photocorr")
+
+
+# --- version 3: scan-line gains, blending, --no-blend --------------------------------
+from eval_photometric import footprint  # noqa: E402
+from tests.conftest import FLICKER_TRUTH  # noqa: E402
+
+
+def test_no_blend_writes_the_gains_only_correction(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    assert photometric.main(["--run", str(run), "--no-blend"]) == 0
+    block = _report(run)["photometric"]
+    assert block["blend"]["applied"] is False and block["blend"]["error"] is None
+    assert "blend" not in block["files"]
+    assert not photometric.corrected_paths(run, "HSI")["blend"].exists()
+    assert footprint(load_run(run), PhotometricModel.from_dict(block))["violations"] == 0
+
+
+def test_rerun_without_blend_removes_the_old_maps(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    photometric.run(run)
+    assert photometric.corrected_paths(run, "HSI")["blend"].exists()
+    photometric.run(run, blend=False)
+    assert not photometric.corrected_paths(run, "HSI")["blend"].exists()
+    assert photometric.valid_corrected_preview(run, "HSI") is not None
+
+
+def test_blend_failure_writes_the_gains_only_correction(tmp_path, stitched_photo_hsi_run,
+                                                        monkeypatch, capsys):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+
+    def boom(*a, **kw):
+        raise MemoryError("synthetic")
+    monkeypatch.setattr(photometric, "compute_blend", boom)
+    block = photometric.run(run)
+    assert block["blend"]["applied"] is False and "MemoryError" in block["blend"]["error"]
+    assert any("blending failed" in w for w in block["warnings"])
+    assert photometric.valid_corrected_preview(run, "HSI") is not None
+    assert "blending failed" in capsys.readouterr().out
+
+
+def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_run):
+    block = photometric.run(_copy(stitched_flicker_hsi_run, tmp_path))
+    lg = block["line_gains"]
+    assert lg["kept"] is True and lg["form"] == "flat"
+    assert lg["heldout_all_with"]["flat"] < (1 - photometric.LINE_MIN_GAIN) * lg["heldout_all_without"]
+    model = PhotometricModel.from_dict(block)
+    y_all = np.arange(TILE_H, dtype=float)
+    truth = FLICKER_TRUTH["amplitude"] * np.sin(2 * np.pi * y_all / FLICKER_TRUTH["period_lines"])
+    truth -= np.polyval(np.polyfit(y_all, truth, 1), y_all)    # the gauge: no mean, no slope
+    y = y_all[16:-16]           # the last nodes before a tile edge are barely seen by overlaps
+    got = model.line_log_gain(1, y) - model.line_log_gain(0, y)  # tiles 0 and 1 share rows
+    assert np.corrcoef(got, truth[16:-16])[0, 1] > 0.98
+    assert np.abs(got - truth[16:-16]).max() < 0.03
+
+
+def test_line_term_is_dropped_without_flicker(tmp_path, stitched_photo_hsi_run):
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    lg = photometric.run(run)["line_gains"]
+    assert lg["kept"] is False and "profiles" not in lg
+    assert PhotometricModel.from_dict(_report(run)["photometric"]).lines is None
+
+
+def test_implausible_line_gains_are_dropped(tmp_path, stitched_flicker_hsi_run, monkeypatch):
+    run = _copy(stitched_flicker_hsi_run, tmp_path)
+    real = photometric.plausible
+    monkeypatch.setattr(photometric, "plausible",
+                        lambda m, h, w: m.lines is None and real(m, h, w))
+    block = photometric.run(run)
+    assert block["line_gains"]["kept"] is False
+    assert any("scan-line" in w for w in block["warnings"])
+
+
+def test_version_2_block_still_evaluates(tmp_path, stitched_photo_hsi_run):
+    import evaluate
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    photometric.run(run, blend=False)
+    rep = _report(run)
+    for k in ("blend", "line_gains"):
+        rep["photometric"].pop(k)
+    rep["photometric"]["version"] = 2
+    (run / "placement.json").write_text(json.dumps(rep))
+    assert evaluate.run(run, figures=False)["M8"]["violations"] == 0
