@@ -17,7 +17,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
@@ -27,9 +27,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import envi_io  # noqa: E402
 import stitcher  # noqa: E402
 from eval_context import RunError, load_run, run_fingerprint  # noqa: E402
-from photometric_model import (MONOMIALS, N_LINEAR, N_SHAPES,  # noqa: E402
-                               PhotometricModel, gain_range, monomials,
-                               normalize_gauge, sensor_norm)
+from photometric_model import (LINE_FORMS, MONOMIALS, N_LINEAR, N_SHAPES,  # noqa: E402
+                               PhotometricModel, gain_range, line_interp, line_nodes,
+                               monomials, normalize_gauge, sensor_norm)
 
 # --- sampling of overlap blocks ---------------------------------------------
 BLOCK = 8                  # block size, canvas px
@@ -61,6 +61,13 @@ FIELD_MIN_CONDITION = 0.05
 # fraction of the main direction (e.g. across a single row) holds its linear
 # camera term at 0 instead of keeping the tile gains free of a trend along it
 TILT_MIN_SPREAD = 0.1
+
+# scan-line gains (design 2026-12-06 §4.2): one profile per tile along the sensor rows,
+# the pushbroom scan (time) axis; measured on Croke: 8-row bands, held-out 7.2 -> 5.0 %
+LINE_BIN = 8               # sensor rows between profile nodes
+LINE_SMOOTH = 0.05         # second-difference smoothing, relative to the data weight
+LINE_RIDGE = 1e-3          # ridge, relative: rows no overlap sees stay at 0
+LINE_MIN_GAIN = 0.05       # keep the profiles only if held-out mismatch drops >= 5 % (relative)
 
 MODEL_VERSION = 2          # 1 (until 2026-12-05): no linear camera terms
 MODEL_NAME = "camera-field (linear + quadric) + tile-gain, 2 spectral shapes"
@@ -369,9 +376,10 @@ def mismatch(samples, wavelengths, model=None, rows=None, floor=FLOOR):
     return _stats(res, valid, ci, cj, wavelengths)
 
 
-def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR):
+def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR, lines=None):
     """2-fold spatial cross-validation of the whole fit: held-out mismatch
-    before and after, pooled over both folds."""
+    before and after, pooled over both folds. lines: None, or a scan-line form
+    (LINE_FORMS) whose profiles are refitted on each training half too."""
     fold = ((samples.cy // CV_CELL).astype(int) + (samples.cx // CV_CELL).astype(int)) % 2 == 0
     res, valid, ci, cj = _residuals(samples, None, floor)
     res, ci, cj = res.copy(), ci.copy(), cj.copy()
@@ -380,10 +388,94 @@ def cross_validate(samples, h, w, tiles, wavelengths, use_field, floor=FLOOR):
         if not test.any() or not train.any():
             continue
         model, _ = fit(samples, h, w, tiles, wavelengths, use_field, rows=train, floor=floor)
+        if lines:
+            model = with_line_gains(model, fit_line_gains(samples, model, h, rows=train,
+                                                          floor=floor, form=lines), lines)
         r, _, a, b = _residuals(samples, model, floor)
         res[test], ci[test], cj[test] = r[test], a[test], b[test]
     return {"before": mismatch(samples, wavelengths, None, floor=floor),
             "after": _stats(res, valid, ci, cj, wavelengths)}
+
+
+# ----------------------------------------------------------------------------
+# scan-line gains (design 2026-12-06 §4.2)
+# ----------------------------------------------------------------------------
+def _row_basis(h, n_nodes, bin_lines):
+    """(h, n_nodes) interpolation weights of every sensor row 0..h-1."""
+    i0, f = line_interp(np.arange(h, dtype=float), n_nodes, bin_lines)
+    B = np.zeros((h, n_nodes))
+    B[np.arange(h), i0] += 1.0 - f
+    B[np.arange(h), i0 + 1] += f
+    return B
+
+
+def fit_line_gains(samples, model, h, rows=None, floor=FLOOR, form="flat", bin_lines=None):
+    """Scan-line profiles (n_tiles, n_nodes) fitted to what `model` leaves in the
+    overlap blocks (rows: training mask, None = all). Each tile's interpolated
+    profile has zero mean and zero slope over the sensor rows 0..h-1: those
+    belong to the tile gain and to the shared camera terms."""
+    import scipy.sparse as sp
+    bin_lines = LINE_BIN if bin_lines is None else int(bin_lines)
+    T, N = len(model.tiles), line_nodes(h, bin_lines).size
+    D, valid = _log_ratio(samples, floor)
+    rows = np.ones(samples.n, bool) if rows is None else np.asarray(rows, bool)
+    W = (valid & rows[:, None]).astype(float)
+    Gi, Gj = _block_log_gains(samples, model)
+    R = D - (Gi - Gj)                                     # what the gain model leaves
+    sig = np.ones(D.shape[1]) if form == "flat" else np.asarray(model.shapes[0], float)
+    den = (W * sig ** 2).sum(axis=1)
+    q = (den > 0).astype(float)
+    r = np.where(den > 0, (W * R * sig).sum(axis=1) / np.where(den > 0, den, 1.0), 0.0)
+    i0, fi = line_interp(samples.yi, N, bin_lines)
+    j0, fj = line_interp(samples.yj, N, bin_lines)
+    k = np.arange(samples.n)
+    X = sp.csr_matrix((np.concatenate([1.0 - fi, fi, -(1.0 - fj), -fj]),
+                       (np.concatenate([k, k, k, k]),
+                        np.concatenate([samples.ti * N + i0, samples.ti * N + i0 + 1,
+                                        samples.tj * N + j0, samples.tj * N + j0 + 1]))),
+                      shape=(samples.n, T * N))
+    B = _row_basis(h, N, bin_lines)
+    yc = np.arange(h, dtype=float) - (h - 1) / 2.0
+    c_mean, c_slope = B.mean(axis=0), (yc @ B) / (yc @ yc)
+    D2 = np.diff(np.eye(N), 2, axis=0)
+    per_tile = (LINE_SMOOTH * (D2.T @ D2) + LINE_RIDGE * np.eye(N)
+                + 1e3 * (np.outer(c_mean, c_mean) + np.outer(c_slope, c_slope)))
+
+    def solve(weights):
+        A = (X.T @ sp.diags(weights) @ X).toarray()
+        m = np.trace(A) / A.shape[0] + 1e-12
+        return np.linalg.solve(A + m * np.kron(np.eye(T), per_tile), X.T @ (weights * r))
+
+    sol = solve(q)
+    used = q > 0
+    if used.sum() >= 50:                                  # one outlier round (Goldman)
+        res = np.abs(r - X @ sol)
+        sol = solve(q * (res <= np.quantile(res[used], 1.0 - OUTLIER_FRAC)))
+    lines = sol.reshape(T, N)
+    nodes_c = np.arange(N) * bin_lines - (h - 1) / 2.0
+    for t in range(T):                                    # exact gauge: no mean, no slope
+        p = B @ lines[t]
+        lines[t] -= p.mean() + (yc @ p) / (yc @ yc) * nodes_c
+    return lines
+
+
+def with_line_gains(model, lines, form, bin_lines=None):
+    """Copy of `model` with the scan-line profiles attached."""
+    return replace(model, lines=np.asarray(lines, float), line_form=form,
+                   line_bin=LINE_BIN if bin_lines is None else int(bin_lines))
+
+
+def choose_line_term(cv_without, cv_with):
+    """The scan-line form to keep: the one with the lowest held-out mismatch,
+    if it is at least LINE_MIN_GAIN (relative) below the mismatch without
+    profiles; otherwise None."""
+    base = cv_without["after"]["robust_sigma"]["all"]
+    scores = {f: cv["after"]["robust_sigma"]["all"] for f, cv in cv_with.items()}
+    scores = {f: v for f, v in scores.items() if v is not None}
+    if not scores or base is None or not base > 0:
+        return None
+    best = min(scores, key=scores.get)
+    return best if (base - scores[best]) / base >= LINE_MIN_GAIN else None
 
 
 def field_conditioning(samples, h, w, n_tiles, floor=FLOOR):

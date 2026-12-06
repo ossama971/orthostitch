@@ -256,3 +256,66 @@ def test_single_row_keeps_cross_row_linear_term_at_zero():
     m = _tile_mean_log_gain(model, 3)
     along = np.polyfit([0.0, 0.35, 0.70], m, 1)[0]                 # per 1000 px along the row
     assert np.abs(along).max() < 1e-3                               # no trend along the row
+
+
+# --- scan-line gains (version 3) ----------------------------------------------------
+from photometric import LINE_MIN_GAIN, choose_line_term, fit_line_gains, with_line_gains  # noqa: E402
+from photometric_model import line_interp  # noqa: E402
+
+FLICKER_LAYOUT = [(0, 0), (350, 37), (0, 350), (350, 387)]
+NAMES4 = [f"t{i}" for i in range(4)]
+
+
+def _flicker(t, x, y):
+    """Achromatic scan-line flicker on tiles 1 and 2 (sensor row y)."""
+    t, y = np.asarray(t), np.asarray(y, float)
+    amp = np.where(t == 1, 0.06, np.where(t == 2, 0.04, 0.0))
+    return np.outer(amp * np.sin(2 * np.pi * y / 64 + t), np.ones(SHAPE.size))
+
+
+def _profile(lines, t, y):
+    i0, f = line_interp(y, lines.shape[1], 8)
+    return (1 - f) * lines[t, i0] + f * lines[t, i0 + 1]
+
+
+def test_line_gains_explain_scan_line_flicker():
+    s = _seen_through(_layout_samples(FLICKER_LAYOUT), _flicker)
+    model, _ = fit(s, 512, 512, NAMES4, WL4)
+    before = mismatch(s, WL4, model)["robust_sigma"]["all"]
+    lines = fit_line_gains(s, model, 512, form="flat")
+    after = mismatch(s, WL4, with_line_gains(model, lines, "flat"))["robust_sigma"]["all"]
+    assert before > 0.02 and after < 0.3 * before
+
+
+def test_line_gains_have_zero_mean_and_slope_per_tile():
+    s = _seen_through(_layout_samples(FLICKER_LAYOUT), _flicker)
+    model, _ = fit(s, 512, 512, NAMES4, WL4)
+    lines = fit_line_gains(s, model, 512, form="flat")
+    y = np.arange(512.0)
+    for t in range(4):
+        p = _profile(lines, t, y)
+        assert abs(p.mean()) < 1e-10 and abs(np.polyfit(y, p, 1)[0]) < 1e-12
+
+
+def test_line_gains_stay_small_without_flicker():
+    s = _seen_through(_layout_samples(GRID3), _camera_linear)
+    model, _ = fit(s, 512, 512, [f"t{i}" for i in range(9)], WL4)
+    assert np.abs(fit_line_gains(s, model, 512, form="flat")).max() < 0.005
+
+
+def test_cross_validation_refits_the_line_gains_per_fold(monkeypatch):
+    s = _seen_through(_layout_samples(FLICKER_LAYOUT), _flicker)
+    seen, real = [], photometric.fit_line_gains
+    monkeypatch.setattr(photometric, "fit_line_gains",
+                        lambda *a, **kw: seen.append(np.asarray(kw["rows"])) or real(*a, **kw))
+    with_l = cross_validate(s, 512, 512, NAMES4, WL4, True, lines="flat")
+    without = cross_validate(s, 512, 512, NAMES4, WL4, True)
+    assert len(seen) == 2 and not seen[0].all() and np.array_equal(seen[0], ~seen[1])
+    assert with_l["after"]["robust_sigma"]["all"] < without["after"]["robust_sigma"]["all"]
+
+
+def test_choose_line_term_keeps_only_clear_gains():
+    cv = lambda a: {"after": {"robust_sigma": {"all": a}}}  # noqa: E731
+    assert LINE_MIN_GAIN == 0.05
+    assert choose_line_term(cv(0.100), {"flat": cv(0.096), "shape1": cv(0.094)}) == "shape1"
+    assert choose_line_term(cv(0.100), {"flat": cv(0.097), "shape1": cv(0.0955)}) is None
