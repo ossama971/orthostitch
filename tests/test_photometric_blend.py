@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from scipy import ndimage as ndi
 
 from photometric_blend import BlendMaps, blend_grids, feather_weights, grid_for, robust_smooth
@@ -161,6 +162,43 @@ def test_blend_maps_round_trip(tmp_path):
     s = maps.summary()
     assert s["tiles_blended"] == 2 and 0 < s["nodes_nonzero_fraction"] < 1
     assert 0 < s["abs_offset_median"] <= s["abs_offset_p95"] < 0.1
+
+
+def test_blend_offsets_lie_on_the_storage_lattice():
+    """What is stored is what is applied: the maps are integer multiples of the
+    storage step (int16 range) as soon as they are made."""
+    import photometric_blend as pb
+    for g in _blend(_images()).grids:
+        k = g.astype(np.float64) / pb.BLEND_QUANTUM
+        assert np.all(k == np.rint(k)) and np.abs(k).max() <= 32767
+
+
+def test_quantize_rounds_to_the_lattice_and_clips():
+    import photometric_blend as pb
+    q = pb.BLEND_QUANTUM
+    got = pb.quantize(np.array([1e-5, 0.5 + q / 3, -0.25 - q / 3, 100.0, -100.0]))
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got, np.float32([0.0, 0.5, -0.25, 32767 * q, -32767 * q]))
+
+
+def test_sidecar_is_compact(tmp_path):
+    """The stored maps take under half the space of the same maps as float32 with
+    the same zlib (the file's fixed overhead aside)."""
+    import zipfile
+    import zlib
+    maps = _blend(_images(), sigma=4.0)
+    maps.save(tmp_path / "b.npz")
+    f32 = sum(len(zlib.compress(g.tobytes(), 6)) for g in maps.grids if g is not None)
+    with zipfile.ZipFile(tmp_path / "b.npz") as z:
+        stored = sum(i.compress_size for i in z.infolist() if i.filename.startswith("g"))
+    assert stored < 0.5 * f32
+
+
+def test_saving_maps_off_the_lattice_is_refused(tmp_path):
+    g = np.full((3, 3, 1), 0.1234567, np.float32)
+    maps = BlendMaps(grids=[g], origins=[(0, 0)], grid=4, sigma=8.0, n_bands=1)
+    with pytest.raises(ValueError, match="lattice"):
+        maps.save(tmp_path / "b.npz")
 
 
 def test_log_offset_is_bilinear_in_the_stored_grid():

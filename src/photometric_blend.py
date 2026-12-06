@@ -32,6 +32,8 @@ OUTLIER_K = 3.0            # second round: |r - S| above OUTLIER_K robust sigmas
 OUTLIER_FLOOR = 0.005      # floor of that robust sigma (log units; about the block noise)
 MIN_SUPPORT = 0.05         # normalised-convolution support below this uses the fallback scale
 FALLBACK_SCALE = 4.0       # fallback scale, in units of sigma
+BLEND_QUANTUM = 2.0 ** -12  # log units (0.024 %): stored offsets are integer multiples of this
+QUANTUM_MAX = 32767         # ... within the int16 range (|offset| <= 8 log units)
 
 
 def grid_for(sigma):
@@ -44,7 +46,30 @@ def constants():
     return {"BLEND_SIGMA": BLEND_SIGMA, "EDGE_QUANTILE": EDGE_QUANTILE,
             "EDGE_MIN_GRADIENT": EDGE_MIN_GRADIENT,
             "OUTLIER_K": OUTLIER_K, "OUTLIER_FLOOR": OUTLIER_FLOOR,
-            "MIN_SUPPORT": MIN_SUPPORT, "FALLBACK_SCALE": FALLBACK_SCALE}
+            "MIN_SUPPORT": MIN_SUPPORT, "FALLBACK_SCALE": FALLBACK_SCALE,
+            "BLEND_QUANTUM": BLEND_QUANTUM}
+
+
+def quantize(a):
+    """`a` rounded to the storage lattice (integer multiples of BLEND_QUANTUM in
+    the int16 range), float32: what the sidecar stores and the correction applies."""
+    k = np.clip(np.rint(np.asarray(a, np.float64) / BLEND_QUANTUM), -QUANTUM_MAX, QUANTUM_MAX)
+    return (k * BLEND_QUANTUM).astype(np.float32)
+
+
+def _delta2(q):
+    """Plane-predictor residual of an int16 grid (ny, nx, ...): the second
+    difference over rows and columns, with int16 wrap-around."""
+    d = q.copy()
+    d[1:] -= q[:-1]
+    e = d.copy()
+    e[:, 1:] -= d[:, :-1]
+    return e
+
+
+def _undelta2(e):
+    """Exact inverse of _delta2 (cumulative sums, int16 wrap-around)."""
+    return np.cumsum(np.cumsum(e, axis=1, dtype=np.int16), axis=0, dtype=np.int16)
 
 
 def feather_weights(footprints, boxes, canvas_shape):
@@ -154,7 +179,7 @@ def robust_smooth(r, valid, guide, sigma):
 @dataclass
 class BlendMaps:
     """Blend maps o_t of every tile on a coarse canvas grid (None: tile not blended)."""
-    grids: list        # per tile (ny, nx, n_bands) float32, or None
+    grids: list        # per tile (ny, nx, n_bands) float32 on the storage lattice, or None
     origins: list      # per tile (y0, x0): canvas position of node (0, 0)
     grid: int          # node spacing, px
     sigma: float       # blend scale the maps were made with, px
@@ -178,23 +203,30 @@ class BlendMaps:
                 + ty * (1.0 - tx) * g[i0 + 1, j0] + ty * tx * g[i0 + 1, j0 + 1])
 
     def save(self, path):
+        """Store the maps exactly: int16 multiples of BLEND_QUANTUM, as plane-predictor
+        residuals, zlib-compressed. Refuses maps off that lattice (blend_grids makes
+        them on it), so what is stored is always what was applied."""
         arrays = {"grid": np.array(self.grid), "sigma": np.array(self.sigma),
-                  "n_bands": np.array(self.n_bands),
+                  "n_bands": np.array(self.n_bands), "quantum": np.array(BLEND_QUANTUM),
                   "origins": np.array(self.origins, np.int64).reshape(-1, 2),
                   "has": np.array([g is not None for g in self.grids])}
         for t, g in enumerate(self.grids):
             if g is not None:
-                arrays[f"g{t}"] = np.asarray(g, np.float32)
+                k = np.asarray(g, np.float64) / BLEND_QUANTUM
+                q = np.rint(k)
+                if not (np.array_equal(k, q) and np.abs(q).max(initial=0) <= QUANTUM_MAX):
+                    raise ValueError(f"blend map of tile {t} is not on the storage lattice")
+                arrays[f"g{t}"] = _delta2(q.astype(np.int16))
         np.savez_compressed(path, **arrays)
 
     @classmethod
     def load(cls, path):
         """Read a sidecar written by save(); raises if it is missing or damaged."""
         with np.load(path) as z:
-            has = z["has"]
-            return cls(grids=[z[f"g{t}"].astype(np.float32) if has[t] else None
-                              for t in range(has.size)],
-                       origins=[(int(o[0]), int(o[1])) for o in z["origins"]],
+            has, quantum = z["has"], float(z["quantum"])
+            grids = [(_undelta2(z[f"g{t}"]).astype(np.float64) * quantum).astype(np.float32)
+                     if has[t] else None for t in range(has.size)]
+            return cls(grids=grids, origins=[(int(o[0]), int(o[1])) for o in z["origins"]],
                        grid=int(z["grid"]), sigma=float(z["sigma"]), n_bands=int(z["n_bands"]))
 
     def summary(self):
@@ -260,6 +292,6 @@ def blend_grids(values, footprints, boxes, canvas_shape, n_bands, floor, sigma=N
             wb = _crop(weights[b], boxes[b], B)[YY, XX]
             acc[a][np.ix_(iy, jx)] += sign * wb[..., None] * S[YY, XX]
             touched[a] = True
-    grids = [acc[t].astype(np.float32) if touched[t] else None for t in range(len(boxes))]
+    grids = [quantize(acc[t]) if touched[t] else None for t in range(len(boxes))]
     return BlendMaps(grids=grids, origins=[(int(b[0]), int(b[2])) for b in boxes], grid=grid,
                      sigma=sigma, n_bands=int(n_bands))
