@@ -355,7 +355,8 @@ def test_blend_failure_writes_the_gains_only_correction(tmp_path, stitched_photo
 
 
 def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_run):
-    block = photometric.run(_copy(stitched_flicker_hsi_run, tmp_path))
+    run = _copy(stitched_flicker_hsi_run, tmp_path)
+    block = photometric.run(run)
     lg = block["line_gains"]
     assert lg["kept"] is True and lg["form"] == "flat"
     assert lg["heldout_all_with"]["flat"] < (1 - photometric.LINE_MIN_GAIN) * lg["heldout_all_without"]
@@ -363,10 +364,16 @@ def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_
     y_all = np.arange(TILE_H, dtype=float)
     truth = FLICKER_TRUTH["amplitude"] * np.sin(2 * np.pi * y_all / FLICKER_TRUTH["period_lines"])
     truth -= np.polyval(np.polyfit(y_all, truth, 1), y_all)    # the gauge: no mean, no slope
-    y = y_all[16:-16]           # the last nodes before a tile edge are barely seen by overlaps
+    # compare where the overlap of tiles 0 and 1 is seen, one profile node inside its blocks
+    # (rows nearer a tile edge carry no block, depending on how the run registered)
+    s = photometric.sample_overlaps(load_run(run))
+    k = (s.ti == 0) & (s.tj == 1)
+    lo, hi = int(np.ceil(s.yj[k].min())) + 8, int(np.floor(s.yj[k].max())) - 8
+    y = y_all[lo:hi + 1]
     got = model.line_log_gain(1, y) - model.line_log_gain(0, y)  # tiles 0 and 1 share rows
-    assert np.corrcoef(got, truth[16:-16])[0, 1] > 0.98
-    assert np.abs(got - truth[16:-16]).max() < 0.03
+    assert hi - lo > 0.9 * TILE_H
+    assert np.corrcoef(got, truth[lo:hi + 1])[0, 1] > 0.98
+    assert np.abs(got - truth[lo:hi + 1]).max() < 0.03
 
 
 def test_line_term_is_dropped_without_flicker(tmp_path, stitched_photo_hsi_run):
