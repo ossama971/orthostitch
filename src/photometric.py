@@ -25,6 +25,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import envi_io  # noqa: E402
+import photometric_blend  # noqa: E402
 import stitcher  # noqa: E402
 from eval_context import RunError, load_run, run_fingerprint  # noqa: E402
 from photometric_model import (LINE_FORMS, MONOMIALS, N_LINEAR, N_SHAPES,  # noqa: E402
@@ -44,8 +45,14 @@ EVAL_OFFSET = 4            # evaluation grid offset from the fit grid (px)
 SUFFIX = "_photocorr"
 CHUNK = 1_000_000          # mosaic pixels corrected per batch (bounds memory)
 DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame linear + '
-               'quadric + tile gain, 2 spectral shapes (photometric v2). Parameters: '
-               'placement.json "photometric" block. Lossless mosaic: {name}_pano.bil')
+               'quadric + tile gain (+ scan-line gains), 2 spectral shapes (photometric v3). '
+               'Parameters: placement.json "photometric" block. Lossless mosaic: '
+               '{name}_pano.bil')
+DESCRIPTION_BLENDED = ('PHOTOMETRICALLY CORRECTED AND BLENDED (not lossless). Model: '
+                       'camera-frame linear + quadric + tile gain (+ scan-line gains), 2 '
+                       'spectral shapes, overlaps blended (photometric v3). Parameters: '
+                       'placement.json "photometric" block; blend maps: '
+                       '{name}_pano_photocorr_blend.npz. Lossless mosaic: {name}_pano.bil')
 
 # --- guards (Hugin-style plausibility, design §3 step 7) ------------------------
 # allowed G at every tile, sensor position and band. Measured blue-band gains of
@@ -517,25 +524,66 @@ def tile_groups(samples, n_tiles, floor=FLOOR):
 # ----------------------------------------------------------------------------
 # apply (design §4)
 # ----------------------------------------------------------------------------
-def correct_pixels(model, values, t, x, y):
+def correct_pixels(model, values, t, x, y, offset=None):
     """Corrected spectra (n, bands) float32 of tile t's pixels at sensor px
-    (x, y): captured * exp(-log G), computed in float64."""
-    return (np.asarray(values, np.float64) * np.exp(-model.log_gain(t, x, y))).astype(np.float32)
+    (x, y): captured * exp(-log G - offset), computed in float64 (offset: the
+    blend map at those pixels, or None)."""
+    lg = model.log_gain(t, x, y)
+    if offset is not None:
+        lg = lg + offset
+    return (np.asarray(values, np.float64) * np.exp(-lg)).astype(np.float32)
 
 
 def corrected_paths(out_dir, name):
     out_dir = Path(out_dir)
     mosaic = out_dir / f"{name}_pano{SUFFIX}.bil"
     return {"mosaic": mosaic, "header": Path(str(mosaic) + ".hdr"),
-            "preview": out_dir / f"{name}_pano{SUFFIX}_rgb.png"}
+            "preview": out_dir / f"{name}_pano{SUFFIX}_rgb.png",
+            "blend": out_dir / f"{name}_pano{SUFFIX}_blend.npz"}
 
 
-def write_corrected(ctx, model):
+def tile_values(ctx, model, t, box):
+    """Tile t's gains-corrected values (hb, wb, bands) float64 on canvas box
+    (y0, y1, x0, x1), read at exactly the stitch's rounded source pixels;
+    NaN where the tile does not cover the canvas."""
+    by0, by1, bx0, bx1, ix, iy = ctx.tile_maps[t]
+    y0, y1, x0, x1 = box
+    h, w = ctx.loader.shape
+    out = np.full((y1 - y0, x1 - x0, ctx.loader.n_bands), np.nan)
+    sy0, sy1, sx0, sx1 = max(y0, by0), min(y1, by1), max(x0, bx0), min(x1, bx1)
+    if sy1 <= sy0 or sx1 <= sx0:
+        return out
+    sx = ix[sy0 - by0:sy1 - by0, sx0 - bx0:sx1 - bx0]
+    sy = iy[sy0 - by0:sy1 - by0, sx0 - bx0:sx1 - bx0]
+    inside = (sx >= 0) & (sx < w) & (sy >= 0) & (sy < h)
+    if inside.any():
+        vals = np.asarray(ctx.loader.cube(t)[sy[inside], :, sx[inside]])
+        region = out[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+        region[inside] = correct_pixels(model, vals, t, sx[inside], sy[inside])
+    return out
+
+
+def compute_blend(ctx, model, sigma=None):
+    """Blend maps of this run's overlaps (design 2026-12-06 §4.3); sigma None:
+    photometric_blend.BLEND_SIGMA at call time."""
+    h, w = ctx.loader.shape
+    boxes, footprints = [], []
+    for by0, by1, bx0, bx1, ix, iy in ctx.tile_maps:
+        boxes.append((by0, by1, bx0, bx1))
+        footprints.append((ix >= 0) & (ix < w) & (iy >= 0) & (iy < h))
+    return photometric_blend.blend_grids(
+        lambda t, box: tile_values(ctx, model, t, box), footprints, boxes, ctx.label.shape,
+        ctx.loader.n_bands, FLOOR * ctx.loader.reflectance_scale, sigma=sigma)
+
+
+def write_corrected(ctx, model, blend=None):
     """Write the corrected mosaic and its preview next to the lossless ones.
 
     Every owned canvas pixel is its lossless value corrected with the gain at
-    its (rounded) source pixel; holes stay 0. The preview shares the lossless
-    preview's stretch so the two compare directly. Returns the file names."""
+    its (rounded) source pixel and, with `blend`, the owning tile's blend map
+    there; holes stay 0. The preview shares the lossless preview's stretch so
+    the two compare directly. With `blend` the maps are stored in the sidecar
+    file; without, a stale sidecar is removed. Returns the file names."""
     pano = ctx.pano()                                  # pre-rotation view
     out = np.zeros(pano.shape, np.float32)
     for t, (by0, by1, bx0, bx1, ix, iy) in enumerate(ctx.tile_maps):
@@ -543,18 +591,45 @@ def write_corrected(ctx, model):
         for s in range(0, sy.size, CHUNK):
             cy, cx = sy[s:s + CHUNK], sx[s:s + CHUNK]
             vals = np.asarray(pano[cy + by0, :, cx + bx0])
-            out[cy + by0, :, cx + bx0] = correct_pixels(model, vals, t, ix[cy, cx], iy[cy, cx])
+            off = None if blend is None else blend.log_offset(t, cy + by0, cx + bx0)
+            out[cy + by0, :, cx + bx0] = correct_pixels(model, vals, t, ix[cy, cx], iy[cy, cx],
+                                                        off)
     paths = corrected_paths(ctx.out_dir, ctx.name)
     hdr = envi_io.read_hdr(str(ctx.pano_path) + ".hdr")
+    desc = DESCRIPTION if blend is None else DESCRIPTION_BLENDED
     envi_io.write_bil(paths["mosaic"], np.rot90(out, ctx.rot_k, axes=(0, 2)), hdr,
-                      DESCRIPTION.format(name=ctx.name))
+                      desc.format(name=ctx.name))
     bands = ctx.loader.rgb_bands
     # NaN pixels (kept as NaN in the mosaic) are shown black, not cast to an undefined byte
     rgb = stitcher.pseudo_rgb(np.nan_to_num(out, nan=0.0), bands,
                               stitcher.pseudo_rgb_limits(pano, bands))
     rgb = np.ascontiguousarray(np.rot90(rgb, ctx.rot_k, axes=(0, 1)))
     cv2.imwrite(str(paths["preview"]), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    return {"mosaic": paths["mosaic"].name, "preview": paths["preview"].name}
+    files = {"mosaic": paths["mosaic"].name, "preview": paths["preview"].name}
+    if blend is not None:
+        blend.save(paths["blend"])
+        files["blend"] = paths["blend"].name
+    elif paths["blend"].exists():
+        paths["blend"].unlink()
+    return files
+
+
+def blend_record(blend, files, error=None):
+    """The placement.json "blend" entry of a correction."""
+    return {"applied": blend is not None, "method": "robust two-band",
+            "sigma_px": None if blend is None else float(blend.sigma),
+            "grid_px": None if blend is None else int(blend.grid),
+            "file": files.get("blend"),
+            "summary": None if blend is None else blend.summary(),
+            "error": error}
+
+
+def load_blend(out_dir, name, block):
+    """The run's blend maps, or None when its correction is not blended. Raises
+    when the block says blended but the sidecar is missing or damaged."""
+    if not ((block or {}).get("blend") or {}).get("applied"):
+        return None
+    return photometric_blend.BlendMaps.load(corrected_paths(out_dir, name)["blend"])
 
 
 # ----------------------------------------------------------------------------
@@ -592,14 +667,15 @@ def valid_corrected_preview(out_dir, name):
     block = report.get("photometric")
     paths = corrected_paths(out_dir, name)
     if (not block or block.get("run_fingerprint") != run_fingerprint(report)
-            or corrected_problem(out_dir, name) or not paths["preview"].is_file()):
+            or corrected_problem(out_dir, name, block) or not paths["preview"].is_file()):
         return None
     return paths["preview"]
 
 
-def corrected_problem(out_dir, name):
-    """Why the corrected mosaic cannot be read (missing, no header, wrong size),
-    or None when it is complete."""
+def corrected_problem(out_dir, name, block=None):
+    """Why the corrected mosaic cannot be read (missing, no header, wrong size,
+    or blend maps missing when `block` says it was blended), or None when it
+    is complete."""
     paths = corrected_paths(out_dir, name)
     if not paths["mosaic"].is_file():
         return f"{paths['mosaic'].name} is missing"
@@ -611,6 +687,11 @@ def corrected_problem(out_dir, name):
         return f"{paths['header'].name} is missing or unreadable"
     if paths["mosaic"].stat().st_size != size:
         return f"{paths['mosaic'].name} is incomplete ({paths['mosaic'].stat().st_size} of {size} bytes)"
+    if block is not None and (block.get("blend") or {}).get("applied"):
+        try:
+            load_blend(out_dir, name, block)
+        except Exception:                          # missing, truncated or not an npz
+            return f"{paths['blend'].name} is missing or unreadable"
     return None
 
 

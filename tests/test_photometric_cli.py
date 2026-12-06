@@ -162,8 +162,9 @@ def test_remove_corrected(tmp_path, stitched_photo_hsi_run):
     run = _copy(stitched_photo_hsi_run, tmp_path)
     photometric.run(run)
     paths = photometric.corrected_paths(run, "HSI")
+    existing = [p for p in paths.values() if p.exists()]
     removed = photometric.remove_corrected(run, "HSI")
-    assert sorted(removed) == sorted(paths.values())
+    assert len(existing) >= 3 and sorted(removed) == sorted(existing)
     assert not any(p.exists() for p in paths.values())
     assert photometric.remove_corrected(run, "HSI") == []
     assert photometric.valid_corrected_preview(run, "HSI") is None

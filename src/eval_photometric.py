@@ -8,8 +8,8 @@ from the fit's, so it is in-sample but not the fit's own blocks; the held-out
 
 M8 correction footprint: how far the correction moved the spectra (angle
 between lossless and corrected spectra), the gain range, and a check that every
-owned pixel of the corrected file is exactly lossless x exp(-log G) from the
-stored parameters.
+owned pixel of the corrected file is exactly lossless x exp(-log G - o) from the
+stored parameters (o: the stored blend map of the owning tile, 0 without blending).
 """
 
 import os
@@ -45,8 +45,9 @@ def _sam_deg(a, b):
     return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
 
 
-def footprint(ctx, model):
-    """M8: spectral change, gain range and exhaustive reproducibility check."""
+def footprint(ctx, model, blend=None):
+    """M8: spectral change, gain range and exhaustive reproducibility check
+    (blend: the run's stored blend maps, None for a gains-only correction)."""
     lossless, corrected = ctx.pano(), ctx.pano_photocorr()
     checked = violations = 0
     max_rel = 0.0
@@ -57,7 +58,8 @@ def footprint(ctx, model):
             cy, cx = sy[s:s + photometric.CHUNK], sx[s:s + photometric.CHUNK]
             src = np.asarray(lossless[cy + by0, :, cx + bx0])
             got = np.asarray(corrected[cy + by0, :, cx + bx0])
-            want = photometric.correct_pixels(model, src, t, ix[cy, cx], iy[cy, cx])
+            off = None if blend is None else blend.log_offset(t, cy + by0, cx + bx0)
+            want = photometric.correct_pixels(model, src, t, ix[cy, cx], iy[cy, cx], off)
             diff = np.abs(got.astype(np.float64) - want)
             same_nan = np.isnan(got) & np.isnan(want)
             with np.errstate(invalid="ignore"):

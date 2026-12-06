@@ -5,6 +5,7 @@ import shutil
 import cv2
 import numpy as np
 import pytest
+from scipy import ndimage as ndi
 
 import envi_io
 import photometric
@@ -54,8 +55,9 @@ def test_write_corrected_files(tmp_path, stitched_photo_hsi_run, model):
     files = write_corrected(ctx, model)
     paths = corrected_paths(run, "HSI")
     assert files == {"mosaic": "HSI_pano_photocorr.bil", "preview": "HSI_pano_photocorr_rgb.png"}
-    for p in paths.values():
-        assert p.is_file()
+    for k in ("mosaic", "header", "preview"):
+        assert paths[k].is_file()
+    assert not paths["blend"].exists()                    # gains only: no blend maps
     hdr = envi_io.read_hdr(paths["header"])
     assert hdr["description"][0].startswith("PHOTOMETRICALLY CORRECTED (not lossless)")
     assert hdr["wavelength"] == envi_io.read_hdr(str(lossless) + ".hdr")["wavelength"]
@@ -133,3 +135,172 @@ def test_rotated_run_corrected_matches_unrotated(tmp_path, stitched_photo_hsi_ru
     b = np.asarray(envi_io.open_bil(corrected_paths(rot, "HSI")["mosaic"]))
     assert load_run(flat).rot_k == 0
     np.testing.assert_array_equal(b, np.rot90(a, 1, axes=(0, 2)))
+
+
+# --- blending (version 3) -------------------------------------------------------------
+from eval_spectra import seam_visibility  # noqa: E402
+from photometric import compute_blend, load_blend, tile_values  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def patchy(stitched_patchy_hsi_run):
+    """(gains model, blend maps) of the patchy fixture."""
+    ctx = load_run(stitched_patchy_hsi_run)
+    m, _ = photometric.fit(photometric.sample_overlaps(ctx), TILE_H, TILE_W,
+                           list(ctx.loader.names), ctx.loader.wavelengths)
+    return m, compute_blend(ctx, m)
+
+
+def _both(tmp_path, run, model, blend):
+    """Contexts of two copies of `run`, corrected without and with the blend."""
+    a, b = _copy(run, tmp_path, "gains"), _copy(run, tmp_path, "blend")
+    write_corrected(load_run(a), model)
+    write_corrected(load_run(b), model, blend)
+    return load_run(a), load_run(b)
+
+
+def _sam(a, b):
+    c = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
+    return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+
+def test_tile_values_are_the_gains_corrected_source_pixels(tmp_path, stitched_patchy_hsi_run,
+                                                           patchy):
+    model, _ = patchy
+    ctx = load_run(_copy(stitched_patchy_hsi_run, tmp_path))
+    write_corrected(ctx, model)
+    corr = ctx.pano_photocorr()
+    for t, (by0, by1, bx0, bx1, _, _) in enumerate(ctx.tile_maps):
+        v = tile_values(ctx, model, t, (by0, by1, bx0, bx1))
+        ys, xs = np.nonzero(ctx.label[by0:by1, bx0:bx1] == t)
+        np.testing.assert_array_equal(v[ys, xs].astype(np.float32),
+                                      np.asarray(corr[ys + by0, :, xs + bx0]))
+
+
+def test_blend_removes_the_seams(tmp_path, stitched_patchy_hsi_run, stitched_hsi_run, patchy):
+    gains, blended = _both(tmp_path, stitched_patchy_hsi_run, *patchy)
+    m_gain = seam_visibility(gains, pano=gains.pano_photocorr())["median_ratio"]
+    m_blend = seam_visibility(blended, pano=blended.pano_photocorr())["median_ratio"]
+    m_clean = seam_visibility(load_run(stitched_hsi_run))["median_ratio"]
+    assert m_gain >= m_clean + 0.3                           # the patches leave visible seams
+    assert m_blend <= max(1.15 * m_clean, m_clean + 0.1)     # ... which the blend removes
+
+
+def test_blend_leaves_single_tile_pixels_exact(tmp_path, stitched_patchy_hsi_run, patchy):
+    gains, blended = _both(tmp_path, stitched_patchy_hsi_run, *patchy)
+    g = patchy[1].grid
+    a, b = np.asarray(gains.pano_photocorr()), np.asarray(blended.pano_photocorr())
+    for t in range(len(gains.tile_maps)):
+        others = np.zeros(gains.label.shape, bool)
+        for u, (cy0, cy1, cx0, cx1, jx, jy) in enumerate(gains.tile_maps):
+            if u != t:
+                others[cy0:cy1, cx0:cx1] |= (jx >= 0) & (jx < TILE_W) & (jy >= 0) & (jy < TILE_H)
+        far = ~ndi.binary_dilation(others, structure=np.ones((3, 3), bool), iterations=g + 1)
+        ys, xs = np.nonzero((gains.label == t) & far)
+        assert ys.size > 0
+        np.testing.assert_array_equal(b[ys, :, xs], a[ys, :, xs])
+
+
+def test_blend_keeps_spectral_shape_within_the_tiles_disagreement(tmp_path,
+                                                                   stitched_patchy_hsi_run, patchy):
+    """In blend zones a pixel turns at most as far as the tiles there disagree (+0.5 deg).
+    Both tiles carry the same scene noise here, so their per-pixel spectra differ only by
+    the smooth patches: no low-pass is needed to get the tiles' smooth spectra."""
+    model, blend = patchy
+    gains, blended = _both(tmp_path, stitched_patchy_hsi_run, model, blend)
+    a, b = gains.pano_photocorr(), blended.pano_photocorr()
+    vals = [tile_values(gains, model, t, tuple(m[:4])) for t, m in enumerate(gains.tile_maps)]
+    ok = total = 0
+    for t, (by0, by1, bx0, bx1, _, _) in enumerate(gains.tile_maps):
+        ys, xs = np.nonzero(gains.label[by0:by1, bx0:bx1] == t)
+        zone = np.abs(blend.log_offset(t, ys + by0, xs + bx0)).max(axis=1) > 0
+        ys, xs = ys[zone], xs[zone]
+        cy, cx = ys + by0, xs + bx0
+        turn = _sam(np.asarray(a[cy, :, cx], float), np.asarray(b[cy, :, cx], float))
+        worst = np.zeros(cy.size)
+        for u, (uy0, uy1, ux0, ux1, _, _) in enumerate(gains.tile_maps):
+            if u == t:
+                continue
+            inb = (cy >= uy0) & (cy < uy1) & (cx >= ux0) & (cx < ux1)
+            vu = np.full((cy.size, vals[u].shape[2]), np.nan)
+            vu[inb] = vals[u][cy[inb] - uy0, cx[inb] - ux0]
+            worst = np.fmax(worst, np.nan_to_num(_sam(vals[t][ys, xs], vu)))
+        ok += int((turn <= worst + 0.5).sum())
+        total += cy.size
+    assert total > 0 and ok >= 0.99 * total
+
+
+def test_blended_file_is_labelled_and_keeps_its_maps(tmp_path, stitched_patchy_hsi_run, patchy):
+    model, blend = patchy
+    run = _copy(stitched_patchy_hsi_run, tmp_path)
+    files = write_corrected(load_run(run), model, blend)
+    paths = corrected_paths(run, "HSI")
+    assert files == {"mosaic": "HSI_pano_photocorr.bil", "preview": "HSI_pano_photocorr_rgb.png",
+                     "blend": "HSI_pano_photocorr_blend.npz"}
+    hdr = envi_io.read_hdr(paths["header"])
+    assert hdr["description"][0].startswith("PHOTOMETRICALLY CORRECTED AND BLENDED (not lossless)")
+    back = load_blend(run, "HSI", {"blend": {"applied": True}})
+    ys, xs = (a.ravel() for a in np.mgrid[0:50, 0:50])
+    np.testing.assert_array_equal(back.log_offset(0, ys, xs), blend.log_offset(0, ys, xs))
+    write_corrected(load_run(run), model)                    # re-written without the blend
+    assert not paths["blend"].exists()
+    assert load_blend(run, "HSI", {"blend": {"applied": False}}) is None
+
+
+def test_footprint_reproduces_and_inverts_the_blend(tmp_path, stitched_patchy_hsi_run, patchy):
+    from eval_photometric import footprint
+    model, blend = patchy
+    ctx = load_run(_copy(stitched_patchy_hsi_run, tmp_path))
+    write_corrected(ctx, model, blend)
+    fp = footprint(ctx, model, blend)
+    assert fp["violations"] == 0 and fp["pixels_checked"] > 0
+    assert footprint(ctx, model)["violations"] > 0           # ignoring the maps is caught
+    lossless, corr = np.asarray(ctx.pano()), np.asarray(ctx.pano_photocorr())
+    by0, by1, bx0, bx1, ix, iy = ctx.tile_maps[1]
+    ys, xs = np.nonzero(ctx.label[by0:by1, bx0:bx1] == 1)
+    undo = corr[ys + by0, :, xs + bx0] * np.exp(model.log_gain(1, ix[ys, xs], iy[ys, xs])
+                                                  + blend.log_offset(1, ys + by0, xs + bx0))
+    np.testing.assert_allclose(undo, lossless[ys + by0, :, xs + bx0], rtol=1e-6)
+
+
+def test_missing_maps_make_a_blended_correction_unusable(tmp_path, corrected_photo_hsi_run):
+    run = _copy(corrected_photo_hsi_run, tmp_path)
+    corrected_paths(run, "HSI")["blend"].unlink(missing_ok=True)
+    rep = json.loads((run / "placement.json").read_text())
+    rep["photometric"]["blend"] = {"applied": True, "file": "HSI_pano_photocorr_blend.npz"}
+    (run / "placement.json").write_text(json.dumps(rep))
+    assert "HSI_pano_photocorr_blend.npz" in photometric.corrected_problem(run, "HSI",
+                                                                           rep["photometric"])
+    assert photometric.valid_corrected_preview(run, "HSI") is None
+    assert load_run(run).photometric_block() is None
+
+
+def test_rotated_run_blend_matches_unrotated(tmp_path, stitched_patchy_hsi_run, patchy):
+    model, _ = patchy
+    flat = _copy(stitched_patchy_hsi_run, tmp_path, "flat")
+    rot = _copy(stitched_patchy_hsi_run, tmp_path, "rot")
+    _rotate_run(rot)
+    for run in (flat, rot):
+        ctx = load_run(run)
+        write_corrected(ctx, model, compute_blend(ctx, model))
+    a = np.asarray(envi_io.open_bil(corrected_paths(flat, "HSI")["mosaic"]))
+    b = np.asarray(envi_io.open_bil(corrected_paths(rot, "HSI")["mosaic"]))
+    np.testing.assert_array_equal(b, np.rot90(a, 1, axes=(0, 2)))
+
+
+def test_nan_pixels_stay_nan_with_blend(tmp_path, stitched_patchy_hsi_run, patchy):
+    model, blend = patchy
+    run = _copy(stitched_patchy_hsi_run, tmp_path)
+    lab = load_run(run).label                                # rotation_k is 0 here
+    ys, xs = np.nonzero((lab[:, :-1] >= 0) & (lab[:, 1:] >= 0) & (lab[:, :-1] != lab[:, 1:]))
+    y, x = int(ys[len(ys) // 2]), int(xs[len(xs) // 2])     # a seam pixel: inside an overlap
+    hdr = envi_io.read_hdr(str(run / "HSI_pano.bil") + ".hdr")
+    mm = np.memmap(run / "HSI_pano.bil", dtype=np.float32, mode="r+",
+                   shape=(int(hdr["lines"]), int(hdr["bands"]), int(hdr["samples"])))
+    mm[y, 0, x] = np.nan
+    mm.flush()
+    del mm
+    write_corrected(load_run(run), model, blend)
+    out = np.asarray(envi_io.open_bil(corrected_paths(run, "HSI")["mosaic"]))
+    assert np.isnan(out[y, 0, x]) and np.all(np.isfinite(out[y, 1:, x]))
+    assert np.isnan(out).sum() == 1

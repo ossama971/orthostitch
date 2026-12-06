@@ -101,7 +101,7 @@ class RunContext:
         elif block.get("run_fingerprint") != self.fingerprint:
             reason = "it was made for a different stitch of this folder"
         else:
-            reason = photometric.corrected_problem(self.out_dir, self.name)
+            reason = photometric.corrected_problem(self.out_dir, self.name, block)
         if reason:
             print(f"  warning: corrected mosaic ignored: {reason}")
             return None

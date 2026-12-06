@@ -92,7 +92,24 @@ def truth_log_gain(t, x, y):
     return _photo_log_gain(PHOTO_TRUTH, t, x, y)
 
 
-def write_hsi_fixture(root, gains=None, photometric=None):
+# smooth, patchy, colour-shifted per-tile differences the gain model cannot
+# capture (what version 3's blending has to hide): white noise smoothed at
+# sigma_px, scaled to std, with a spectral tilt per tile
+PATCH_TRUTH = {"sigma_px": 40.0, "std": 0.12, "tilts": [0.5, -0.5, 0.3, -0.3], "seed": 7}
+
+
+def _patch_log_gain(p, t):
+    """(TILE_H, TILE_W, n_bands) log multiplier PATCH_TRUTH-like dict p puts on tile t."""
+    from scipy.ndimage import gaussian_filter
+    f = gaussian_filter(np.random.default_rng(p["seed"] + t).normal(size=(TILE_H, TILE_W)),
+                        p["sigma_px"])
+    f *= p["std"] / f.std()
+    nb = len(HSI_WAVELENGTHS)
+    tilt = 1.0 + p["tilts"][t] * (np.arange(nb) - (nb - 1) / 2.0) / ((nb - 1) / 2.0)
+    return f[..., None] * tilt[None, None, :]
+
+
+def write_hsi_fixture(root, gains=None, photometric=None, patches=None):
     """The same 2x2 crops as 6-band float32 ENVI BIL cubes (+ RGB scene ortho).
 
     Bands: R, G, B, (R+G)/2, 0.7*B, mean, in [0, 1], with seeded noise
@@ -100,6 +117,8 @@ def write_hsi_fixture(root, gains=None, photometric=None):
     gains: {tile_index: factor} multiplies that tile's cube before writing.
     photometric: a PHOTO_TRUTH-like dict; each tile is multiplied by its
     exp(log gain) over its full pixel grid before writing.
+    patches: a PATCH_TRUTH-like dict; each tile is then multiplied by its
+    smooth patchy exp(log multiplier).
     Returns (tiles_dir, ortho_path)."""
     import envi_io
     scene = _scene()
@@ -120,6 +139,9 @@ def write_hsi_fixture(root, gains=None, photometric=None):
             ys, xs = np.mgrid[0:TILE_H, 0:TILE_W]
             lg = _photo_log_gain(photometric, t, xs, ys).reshape(TILE_H, TILE_W, -1)
             tile = (tile * np.exp(lg).transpose(0, 2, 1)).astype(np.float32)
+        if patches:
+            pg = _patch_log_gain(patches, t)                     # (TILE_H, TILE_W, bands)
+            tile = (tile * np.exp(pg).transpose(0, 2, 1)).astype(np.float32)
         envi_io.write_bil(tiles_dir / f"{name}.bil", tile, hdr, "synthetic test tile")
     ortho_path = root / "ortho.png"
     cv2.imwrite(str(ortho_path), cv2.cvtColor(scene, cv2.COLOR_RGB2BGR))
@@ -157,6 +179,18 @@ def stitched_photo_hsi_run(tmp_path_factory):
     import stitcher
     root = tmp_path_factory.mktemp("photo_hsi_run")
     tiles_dir, ortho_path = write_hsi_fixture(root, photometric=PHOTO_TRUTH)
+    out = root / "out"
+    stitcher.stitch(str(tiles_dir), str(ortho_path), str(out), "HSI", params=SYNTH_PARAMS)
+    return out
+
+
+@pytest.fixture(scope="session")
+def stitched_patchy_hsi_run(tmp_path_factory):
+    """The HSI fixture corrupted with PHOTO_TRUTH and PATCH_TRUTH, stitched without
+    correction (output prefix HSI). Shared: copy it before modifying anything inside."""
+    import stitcher
+    root = tmp_path_factory.mktemp("patchy_hsi_run")
+    tiles_dir, ortho_path = write_hsi_fixture(root, photometric=PHOTO_TRUTH, patches=PATCH_TRUTH)
     out = root / "out"
     stitcher.stitch(str(tiles_dir), str(ortho_path), str(out), "HSI", params=SYNTH_PARAMS)
     return out
