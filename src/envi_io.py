@@ -50,13 +50,33 @@ def open_bil(bil_path, hdr=None):
         hdr = read_hdr(str(bil_path) + ".hdr")
     if hdr.get("interleave", "bil").lower() != "bil":
         raise ValueError(f"expected BIL interleave, got {hdr.get('interleave')}")
-    lines = int(hdr["lines"])
-    samples = int(hdr["samples"])
-    bands = int(hdr["bands"])
-    dtype = DTYPE_MAP[int(hdr["data type"])]
-    if int(hdr.get("byte order", 0)) != 0:
-        dtype = np.dtype(dtype).newbyteorder(">")
-    return np.memmap(bil_path, dtype=dtype, mode="r", shape=(lines, bands, samples))
+    lines, bands, samples = bil_shape(hdr)
+    return np.memmap(bil_path, dtype=_bil_dtype(hdr), mode="r", shape=(lines, bands, samples))
+
+
+def bil_shape(hdr):
+    """(lines, bands, samples) of a BIL cube from its header."""
+    return int(hdr["lines"]), int(hdr["bands"]), int(hdr["samples"])
+
+
+def _bil_dtype(hdr):
+    dtype = np.dtype(DTYPE_MAP[int(hdr["data type"])])
+    return dtype.newbyteorder(">") if int(hdr.get("byte order", 0)) != 0 else dtype
+
+
+def read_bil_rows(bil_path, i0, i1, hdr=None):
+    """Lines i0..i1 of a BIL cube as an in-memory (i1 - i0, bands, samples) array.
+    Plain file reads: nothing stays memory-mapped, so passes over a large mosaic
+    keep only the lines they hold."""
+    bil_path = Path(bil_path)
+    if hdr is None:
+        hdr = read_hdr(str(bil_path) + ".hdr")
+    _, bands, samples = bil_shape(hdr)
+    dtype = _bil_dtype(hdr)
+    with open(bil_path, "rb") as f:
+        f.seek(i0 * bands * samples * dtype.itemsize)
+        rows = np.fromfile(f, dtype, count=(i1 - i0) * bands * samples)
+    return rows.reshape(i1 - i0, bands, samples)
 
 
 def write_bil(out_path, cube, template_hdr, description=None):
@@ -67,9 +87,14 @@ def write_bil(out_path, cube, template_hdr, description=None):
     """
     out_path = Path(out_path)
     cube = np.ascontiguousarray(cube, dtype=np.float32)
-    lines, bands, samples = cube.shape
     cube.tofile(out_path)
+    write_bil_header(out_path, cube.shape, template_hdr, description)
 
+
+def write_bil_header(out_path, shape, template_hdr, description=None):
+    """The .hdr of a float32 BIL cube of shape (lines, bands, samples) written to
+    out_path (by write_bil, or block by block by the caller)."""
+    lines, bands, samples = shape
     parts = ["ENVI"]
     if description:
         parts.append("description = {%s}" % description)

@@ -111,3 +111,23 @@ def test_nef_requires_rawpy_message(tmp_path, monkeypatch):
                     reason="rawpy not installed")
 def test_nef_suffix_routed():
     assert ".nef" in modality.IMAGE_EXTS
+
+
+def test_enviloader_release_drops_the_mapping_and_keeps_the_data(tmp_path):
+    """release(i) re-opens tile i's memory map (its resident pages leave the process);
+    release() does it for every tile. What is read afterwards is unchanged."""
+    import envi_io
+    rng = np.random.default_rng(3)
+    hdr = {"wavelength units": "Nanometers", "wavelength": ["450", "550", "650", "750"]}
+    cubes = [rng.random((8, 4, 10), dtype=np.float32) for _ in range(2)]
+    for i, c in enumerate(cubes):
+        envi_io.write_bil(tmp_path / f"t{i}.bil", c, hdr)
+    ld = modality.make_loader(tmp_path)
+    old = [ld.cube(i) for i in range(2)]
+    assert float(np.asarray(old[0][:, 1, :]).sum()) > 0          # touch the pages
+    ld.release(0)
+    assert ld.cube(0) is not old[0] and ld.cube(1) is old[1]
+    ld.release()
+    assert ld.cube(1) is not old[1]
+    for i in range(2):
+        np.testing.assert_array_equal(np.asarray(ld.cube(i)), cubes[i])

@@ -71,6 +71,13 @@ class EnviLoader:
     def cube(self, i):
         return self._cubes[i]                    # memmap, lazy
 
+    def release(self, i=None):
+        """Re-open tile i's memory map (every tile's when i is None) so the pages
+        read so far leave this process's memory; later reads come back from the
+        file (usually the OS cache). Bounds the memory of passes over all tiles."""
+        for j in range(len(self._cubes)) if i is None else (i,):
+            self._cubes[j] = envi_io.open_bil(self._dir / f"{self.names[j]}.bil")
+
     @property
     def wavelengths(self):
         return self._wl

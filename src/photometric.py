@@ -43,7 +43,8 @@ EVAL_OFFSET = 4            # evaluation grid offset from the fit grid (px)
 
 # --- outputs ------------------------------------------------------------------
 SUFFIX = "_photocorr"
-CHUNK = 1_000_000          # mosaic pixels corrected per batch (bounds memory)
+CHUNK = 65_536             # mosaic pixels corrected per batch (bounds memory)
+WRITE_ROWS = 64            # mosaic file rows written per block (bounds memory)
 DESCRIPTION = ('PHOTOMETRICALLY CORRECTED (not lossless). Model: camera-frame linear + '
                'quadric + tile gain (+ scan-line gains), 2 spectral shapes (photometric v3). '
                'Parameters: placement.json "photometric" block. Lossless mosaic: '
@@ -573,9 +574,51 @@ def compute_blend(ctx, model, sigma=None):
     for by0, by1, bx0, bx1, ix, iy in ctx.tile_maps:
         boxes.append((by0, by1, bx0, bx1))
         footprints.append((ix >= 0) & (ix < w) & (iy >= 0) & (iy < h))
+
+    def values(t, box):                           # one tile's pages mapped at a time
+        v = tile_values(ctx, model, t, box)
+        ctx.loader.release(t)
+        return v
     return photometric_blend.blend_grids(
-        lambda t, box: tile_values(ctx, model, t, box), footprints, boxes, ctx.label.shape,
-        ctx.loader.n_bands, FLOOR * ctx.loader.reflectance_scale, sigma=sigma)
+        values, footprints, boxes, ctx.label.shape, ctx.loader.n_bands,
+        FLOOR * ctx.loader.reflectance_scale, sigma=sigma)
+
+
+def _canvas_strip(k, i0, i1, H, W):
+    """Canvas box (y0, y1, x0, x1) of file rows i0..i1 of a mosaic stored rotated by
+    rot90 k over axes (0, 2): canvas rows for k = 0, 2, canvas columns for k = 1, 3."""
+    return [(i0, i1, 0, W), (0, H, W - i1, W - i0), (H - i1, H - i0, 0, W),
+            (0, H, i0, i1)][k % 4]
+
+
+def _correct_strip(ctx, model, blend, lossless, box):
+    """Corrected values of canvas box `box` (float32, shaped like `lossless`, its
+    lossless values): each owned pixel corrected with its tile's gain (and blend
+    map); holes stay 0."""
+    y0, y1, x0, x1 = box
+    out = np.zeros(lossless.shape, np.float32)
+    for t, (by0, by1, bx0, bx1, ix, iy) in enumerate(ctx.tile_maps):
+        sy0, sy1, sx0, sx1 = max(y0, by0), min(y1, by1), max(x0, bx0), min(x1, bx1)
+        if sy1 <= sy0 or sx1 <= sx0:
+            continue
+        cy, cx = np.nonzero(ctx.label[sy0:sy1, sx0:sx1] == t)
+        cy, cx = cy + sy0, cx + sx0
+        for s in range(0, cy.size, CHUNK):
+            py, px = cy[s:s + CHUNK], cx[s:s + CHUNK]
+            off = None if blend is None else blend.log_offset(t, py, px)
+            out[py - y0, :, px - x0] = correct_pixels(
+                model, lossless[py - y0, :, px - x0], t, ix[py - by0, px - bx0],
+                iy[py - by0, px - bx0], off)
+    return out
+
+
+def _lossless_limits(path, bands):
+    """The lossless preview's stretch limits (read through a short-lived map)."""
+    mm = envi_io.open_bil(path)
+    try:
+        return stitcher.pseudo_rgb_limits(mm, bands)
+    finally:
+        del mm
 
 
 def write_corrected(ctx, model, blend=None):
@@ -583,30 +626,34 @@ def write_corrected(ctx, model, blend=None):
 
     Every owned canvas pixel is its lossless value corrected with the gain at
     its (rounded) source pixel and, with `blend`, the owning tile's blend map
-    there; holes stay 0. The preview shares the lossless preview's stretch so
-    the two compare directly. With `blend` the maps are stored in the sidecar
-    file; without, a stale sidecar is removed. Returns the file names."""
-    pano = ctx.pano()                                  # pre-rotation view
-    out = np.zeros(pano.shape, np.float32)
-    for t, (by0, by1, bx0, bx1, ix, iy) in enumerate(ctx.tile_maps):
-        sy, sx = np.nonzero(ctx.label[by0:by1, bx0:bx1] == t)
-        for s in range(0, sy.size, CHUNK):
-            cy, cx = sy[s:s + CHUNK], sx[s:s + CHUNK]
-            vals = np.asarray(pano[cy + by0, :, cx + bx0])
-            off = None if blend is None else blend.log_offset(t, cy + by0, cx + bx0)
-            out[cy + by0, :, cx + bx0] = correct_pixels(model, vals, t, ix[cy, cx], iy[cy, cx],
-                                                        off)
+    there; holes stay 0. The mosaic is streamed: blocks of WRITE_ROWS file rows
+    are read from the lossless file, corrected on the canvas and rotated back,
+    so memory does not grow with the mosaic. The preview shares the lossless
+    preview's stretch so the two compare directly. With `blend` the maps are
+    stored in the sidecar file; without, a stale sidecar is removed. Returns the
+    file names."""
     paths = corrected_paths(ctx.out_dir, ctx.name)
-    hdr = envi_io.read_hdr(str(ctx.pano_path) + ".hdr")
+    src = ctx.pano_path
+    hdr = envi_io.read_hdr(str(src) + ".hdr")
+    shape = envi_io.bil_shape(hdr)
+    H, W = ctx.label.shape
+    k = ctx.rot_k
+    bands = list(ctx.loader.rgb_bands)
+    limits = _lossless_limits(src, bands)
+    preview = np.zeros((shape[0], shape[2], 3), np.uint8)
+    with open(paths["mosaic"], "wb") as f:
+        for i0 in range(0, shape[0], WRITE_ROWS):
+            i1 = min(shape[0], i0 + WRITE_ROWS)
+            lossless = np.rot90(envi_io.read_bil_rows(src, i0, i1, hdr), -k, axes=(0, 2))
+            out = _correct_strip(ctx, model, blend, lossless, _canvas_strip(k, i0, i1, H, W))
+            rows = np.ascontiguousarray(np.rot90(out, k, axes=(0, 2)))
+            rows.tofile(f)
+            # NaN pixels (kept as NaN in the mosaic) are shown black, not cast to an undefined byte
+            preview[i0:i1] = stitcher.pseudo_rgb(np.nan_to_num(rows[:, bands, :], nan=0.0),
+                                                 (0, 1, 2), limits)
     desc = DESCRIPTION if blend is None else DESCRIPTION_BLENDED
-    envi_io.write_bil(paths["mosaic"], np.rot90(out, ctx.rot_k, axes=(0, 2)), hdr,
-                      desc.format(name=ctx.name))
-    bands = ctx.loader.rgb_bands
-    # NaN pixels (kept as NaN in the mosaic) are shown black, not cast to an undefined byte
-    rgb = stitcher.pseudo_rgb(np.nan_to_num(out, nan=0.0), bands,
-                              stitcher.pseudo_rgb_limits(pano, bands))
-    rgb = np.ascontiguousarray(np.rot90(rgb, ctx.rot_k, axes=(0, 1)))
-    cv2.imwrite(str(paths["preview"]), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    envi_io.write_bil_header(paths["mosaic"], shape, hdr, desc.format(name=ctx.name))
+    cv2.imwrite(str(paths["preview"]), cv2.cvtColor(preview, cv2.COLOR_RGB2BGR))
     files = {"mosaic": paths["mosaic"].name, "preview": paths["preview"].name}
     if blend is not None:
         blend.save(paths["blend"])
@@ -748,6 +795,7 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
     floor = FLOOR * ctx.loader.reflectance_scale
     step("sampling tile overlaps")
     samples = sample_overlaps(ctx)
+    ctx.loader.release()                           # sampling's mapped pages leave memory
     n_pairs = len(set(zip(samples.ti.tolist(), samples.tj.tolist())))
     print(f"    {n_pairs} overlapping pairs, {samples.n} blocks")
     if n_pairs < MIN_PAIRS or samples.n < MIN_BLOCKS:

@@ -109,7 +109,8 @@ def test_nan_pixels_stay_nan(tmp_path, stitched_photo_hsi_run, model):
 
 
 def _rotate_run(run):
-    """Rotate a run's outputs by rot90 k=1, as stitched_rotated_run does for PNG."""
+    """Rotate a run's outputs by one more rot90 (k += 1), as stitched_rotated_run does
+    for PNG."""
     bil = run / "HSI_pano.bil"
     hdr = envi_io.read_hdr(str(bil) + ".hdr")
     pano = np.array(envi_io.open_bil(bil))
@@ -121,7 +122,7 @@ def _rotate_run(run):
     rep = json.loads((run / "placement.json").read_text())
     r_inv = np.array([[0, -1, w_old - 1], [1, 0, 0], [0, 0, 1]], float)
     rep["pano_to_ortho_H"] = (np.array(rep["pano_to_ortho_H"]) @ r_inv).tolist()
-    rep["rotation_k"] = 1
+    rep["rotation_k"] = (rep.get("rotation_k", 0) + 1) % 4
     (run / "placement.json").write_text(json.dumps(rep, indent=2))
 
 
@@ -135,6 +136,45 @@ def test_rotated_run_corrected_matches_unrotated(tmp_path, stitched_photo_hsi_ru
     b = np.asarray(envi_io.open_bil(corrected_paths(rot, "HSI")["mosaic"]))
     assert load_run(flat).rot_k == 0
     np.testing.assert_array_equal(b, np.rot90(a, 1, axes=(0, 2)))
+
+
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
+def test_streamed_write_in_small_blocks_matches_for_every_rotation(tmp_path,
+                                                                    stitched_photo_hsi_run,
+                                                                    model, monkeypatch, k):
+    """The mosaic is written in blocks of file rows; blocks that cut the canvas into
+    strips (rows or columns, by rotation) give exactly the rotated one-block result."""
+    flat = _copy(stitched_photo_hsi_run, tmp_path, "flat")
+    monkeypatch.setattr(photometric, "WRITE_ROWS", 100_000)
+    write_corrected(load_run(flat), model)
+    rot = _copy(stitched_photo_hsi_run, tmp_path, "rot")
+    for _ in range(k):
+        _rotate_run(rot)
+    monkeypatch.setattr(photometric, "WRITE_ROWS", 7)
+    write_corrected(load_run(rot), model)
+    assert load_run(rot).rot_k == k
+    a = np.asarray(envi_io.open_bil(corrected_paths(flat, "HSI")["mosaic"]))
+    b = np.asarray(envi_io.open_bil(corrected_paths(rot, "HSI")["mosaic"]))
+    np.testing.assert_array_equal(b, np.rot90(a, k, axes=(0, 2)))
+    pa = cv2.imread(str(corrected_paths(flat, "HSI")["preview"]), cv2.IMREAD_COLOR)
+    pb = cv2.imread(str(corrected_paths(rot, "HSI")["preview"]), cv2.IMREAD_COLOR)
+    np.testing.assert_array_equal(pb, np.rot90(pa, k))
+
+
+def test_streamed_write_never_holds_the_whole_mosaic(tmp_path, stitched_photo_hsi_run, model,
+                                                     monkeypatch):
+    import tracemalloc
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    ctx = load_run(run)
+    monkeypatch.setattr(photometric, "WRITE_ROWS", 8)
+    size = (run / "HSI_pano.bil").stat().st_size
+    tracemalloc.start()
+    try:
+        write_corrected(ctx, model)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 0.75 * size, f"peak {peak} B for a {size} B mosaic"
 
 
 # --- blending (version 3) -------------------------------------------------------------
@@ -304,3 +344,22 @@ def test_nan_pixels_stay_nan_with_blend(tmp_path, stitched_patchy_hsi_run, patch
     out = np.asarray(envi_io.open_bil(corrected_paths(run, "HSI")["mosaic"]))
     assert np.isnan(out[y, 0, x]) and np.all(np.isfinite(out[y, 1:, x]))
     assert np.isnan(out).sum() == 1
+
+
+def test_blend_releases_each_tile_right_after_reading_it(stitched_patchy_hsi_run, patchy,
+                                                          monkeypatch):
+    ctx = load_run(stitched_patchy_hsi_run)
+    reads, released = [], []
+    real_values, real_release = photometric.tile_values, ctx.loader.release
+
+    def values(c, m, t, box):
+        reads.append(t)
+        return real_values(c, m, t, box)
+
+    def release(i=None):
+        released.append(i)
+        return real_release(i)
+    monkeypatch.setattr(photometric, "tile_values", values)
+    monkeypatch.setattr(ctx.loader, "release", release)
+    compute_blend(ctx, patchy[0])
+    assert reads and released == reads

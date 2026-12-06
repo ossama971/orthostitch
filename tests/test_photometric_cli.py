@@ -403,3 +403,19 @@ def test_version_2_block_still_evaluates(tmp_path, stitched_photo_hsi_run):
     rep["photometric"]["version"] = 2
     (run / "placement.json").write_text(json.dumps(rep))
     assert evaluate.run(run, figures=False)["M8"]["violations"] == 0
+
+
+def test_run_releases_the_tile_pages_after_sampling(tmp_path, stitched_photo_hsi_run,
+                                                     monkeypatch):
+    """Sampling reads every overlap of every tile; their mapped pages are let go
+    before the blend and the write (peak memory)."""
+    import modality
+    calls = []
+    real = modality.EnviLoader.release
+
+    def spy(self, i=None):
+        calls.append(i)
+        return real(self, i)
+    monkeypatch.setattr(modality.EnviLoader, "release", spy)
+    photometric.run(_copy(stitched_photo_hsi_run, tmp_path), blend=False)
+    assert None in calls
