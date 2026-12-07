@@ -132,3 +132,23 @@ one neighbour sees improves the checkerboard test by 38 %.
 - **Pair key:** how a pair's blocks are selected (unordered tile pair).
 - **Tolerances:** if a fixture shows that `STRIPE_MIN_BLOCKS` or the test values don't separate
   the cases, decide with numbers and record a ruling.
+
+## Outcome (2026-12-07)
+
+- **Real artworks:** the term was kept on none.
+  - Inmaculada: rejected by the stripe check.
+  - Pedro and Croke: passed both held-out tests, but the profiles (±20–50 %, peaks up to
+    +120 %) failed the plausibility range. The old gauge gave profiles of the same size.
+    Report: `Reports/2026-12-07_scanline-slopes.md`.
+- **Final review:** found that the zero mean per tile, taken over *all* rows, lets the fit
+  swing the end rows that no overlap block sees.
+  - A kept synthetic drift gets ±35–45 % errors at the end rows of edge tiles.
+  - On Croke this produced the +122 % spike. Without it, Croke's profiles would pass every
+    check while still swinging ±26 % inside the tiles.
+- **User decision ("Opt-in (A)"):** the scan-line term is opt-in (`run(..., scan_lines=True)`,
+  `--scan-lines`), with the per-tile slopes and the stripe check behind the switch. The
+  end-row swing is a known limit of the switched-on term.
+- **Review fixes:**
+  - the stored gauge text;
+  - the stripe check skips pairs that are a tile's only link to the rest (`pairs_skipped`);
+  - README wording.

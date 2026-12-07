@@ -164,14 +164,18 @@ The correction only evens out the tiles: overlaps cannot see brightness changes
 across the whole painting (room lighting, a steady ramp), so it leaves the
 large-scale brightness as captured.
 
-Two more steps make the corrected mosaic look like one photograph:
-- **Scan-line flicker.** A brightness profile along each tile's scan lines (lamp
-  flicker or drift while the pushbroom camera scanned) is fitted too. Each tile may
-  have its own slope; a slope shared by all tiles belongs to the camera pattern. The
-  profiles are kept only when they improve the held-out agreement between tiles
-  twice: on held-out patches of the overlaps, and on held-out neighbours (a tile's
-  profile learned from its other neighbours must also improve its agreement with the
-  one left out, so something local to one overlap is not painted across the tile).
+Blending makes the corrected mosaic look like one photograph, and a scan-line term can be
+tried on request:
+- **Scan-line flicker (opt-in, `--scan-lines`).** A brightness profile along each tile's
+  scan lines (lamp flicker or drift while the pushbroom camera scanned). Each tile may have
+  its own slope; a slope shared by all tiles belongs to the camera pattern. It is off by
+  default: on the artworks measured so far the fitted profiles were far larger than lamp
+  flicker can be. When switched on, the profiles are kept only if the gains stay plausible
+  and they improve the held-out agreement between tiles twice: on held-out patches of the
+  overlaps, and, pooled over all neighbour pairs, on held-out neighbours (each pair is left
+  out in turn and the profiles are refitted without it). Both checks only see rows that
+  overlaps see, so a kept profile can still swing in the rows at the tile ends that no
+  overlap sees.
 - **Blending (on by default).** Where two tiles overlap, their remaining smooth
   difference in brightness and colour is faded across the overlap; fine detail
   always comes from the tile that owns the pixel, so nothing is blurred or doubled.
@@ -186,7 +190,8 @@ Two more steps make the corrected mosaic look like one photograph:
 # stitch and correct in one go (off by default)
 python hsi_stitcher/src/stitcher.py --tiles … --ortho … --out … --name MyArtwork --photometric
 
-# or correct an existing run folder (add --no-blend for the gains-only correction)
+# or correct an existing run folder (add --no-blend for the gains-only correction,
+# --scan-lines to also try the scan-line term)
 python hsi_stitcher/src/photometric.py --run /path/to/output
 ```
 

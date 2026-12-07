@@ -363,3 +363,19 @@ git commit -m "feat(photometric): stripe check (each neighbour pair held out) ga
 git add README.md docs/specs/2026-12-06-photometric-blending-design.md
 git commit -m "docs(photometric): per-tile scan-line slopes and the stripe check"
 ```
+
+---
+
+### Final review fixes (user decision 2026-12-07: "Opt-in (A)")
+
+- **Scan-line term opt-in.**
+  - `run(..., scan_lines=False)` and `--scan-lines`. When off, `line_gains` records
+    `tried: false` and the term is not fitted.
+  - Tests: `test_scan_line_term_is_off_by_default`. The flicker test goes through
+    `--scan-lines`; the other scan-line tests pass `scan_lines=True`.
+- **Stored gauge text:** `GAUGE` says the slopes average to zero over the tiles
+  (`test_cli_corrects_run`).
+- **Stripe check skips pairs that are a tile's only link to the rest**, recorded as
+  `pairs_skipped` (`test_stripe_check_skips_pairs_that_would_cut_a_tile_off`). The strip-ramp
+  test now checks the gate: the term is not kept.
+- **README:** opt-in, pooled check, known limit (rows no overlap sees).
