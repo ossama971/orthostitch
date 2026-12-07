@@ -85,8 +85,9 @@ FORMULA = ("corrected = captured * exp(-(sum_k (a[t][k] + c[k]·[u, v, u², uv, 
            "* s[k][band] + l[t](y) * sigma[band]) - o[t](p)[band])")
 GAUGE = ("geometric mean of G over tiles and sensor = 1 per band; tile gains have no "
          "linear trend across the mosaic (overlaps cannot separate it from the linear "
-         "camera terms, which carry it); scan-line profiles have zero mean and zero slope "
-         "per tile")
+         "camera terms, which carry it); scan-line profiles have zero mean per tile; their "
+         "slopes average to zero over the tiles (a slope shared by all tiles is the linear "
+         "camera term)")
 NO_QUADRIC = "no_camera_quadric"
 PHOTO_ONLY = "photometric correction is implemented for hyperspectral (ENVI) runs only"
 
@@ -491,18 +492,41 @@ def stripe_check(samples, h, w, tiles, wavelengths, use_field, form, floor=FLOOR
     so it carries over to the held-out pair; a profile learned from something
     local in one overlap does not. Returns the pooled held-out mismatch (all
     bands) without/with, the number of pairs held out, and the pair that got
-    worst (None values when no pair could be held out)."""
+    worst (None values when no pair could be held out). A pair that is the only
+    link of a tile or group of tiles to the rest is not held out either (counted in
+    `pairs_skipped`): without it that tile's gain would be arbitrary."""
     T = len(tiles)
     key = np.minimum(samples.ti, samples.tj) * T + np.maximum(samples.ti, samples.tj)
+    present = np.unique(key)
+    seen = [int(v) for v in np.unique(np.concatenate([samples.ti, samples.tj]))]
+
+    def groups(without=None):
+        """Number of separate groups of tiles linked by the pairs present."""
+        parent = {t: t for t in seen}
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+        for kk in present:
+            if kk != without:
+                parent[find(int(kk // T))] = find(int(kk % T))
+        return len({find(t) for t in seen})
+
+    linked = groups()
     D, valid = _log_ratio(samples, floor)
     r0, r1 = np.zeros_like(D), np.zeros_like(D)
     c0i, c0j = np.zeros_like(samples.mi), np.zeros_like(samples.mj)
     c1i, c1j = np.zeros_like(samples.mi), np.zeros_like(samples.mj)
     held = np.zeros(samples.n, bool)
-    pairs, worst = 0, None
-    for k in np.unique(key):
+    pairs, skipped, worst = 0, 0, None
+    for k in present:
         m = key == k
         if m.sum() < STRIPE_MIN_BLOCKS:
+            continue
+        if groups(without=k) > linked:             # the only link of a tile to the rest
+            skipped += 1
             continue
         model, _ = fit(samples, h, w, tiles, wavelengths, use_field, rows=~m, floor=floor)
         lined = with_line_gains(model, fit_line_gains(samples, model, h, rows=~m, floor=floor,
@@ -517,7 +541,8 @@ def stripe_check(samples, h, w, tiles, wavelengths, use_field, form, floor=FLOOR
         if s0 is not None and s1 is not None and (worst is None or s1 - s0 > worst[2] - worst[1]):
             worst = ([tiles[int(k // T)], tiles[int(k % T)]], s0, s1)
     out = {"heldout_all_without": None, "heldout_all_with": None, "pairs": pairs,
-           "worst_pair": None, "worst_pair_without": None, "worst_pair_with": None}
+           "pairs_skipped": skipped, "worst_pair": None, "worst_pair_without": None,
+           "worst_pair_with": None}
     if held.any():
         out["heldout_all_without"] = _stats(r0[held], valid[held], c0i[held], c0j[held],
                                             wavelengths)["robust_sigma"]["all"]
@@ -839,12 +864,16 @@ def _deg(v):
     return "n/a" if v is None else f"{v:.2f}°"
 
 
-def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
+def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True, scan_lines=False):
     """Correct a finished hyperspectral run; returns the stored block.
 
     Each step is printed as it starts; status(msg), if given, is called with it
     too (the stitch passes it to the GUI's progress bar). blend: fade the tiles'
     smooth differences across the overlaps (False: the gains-only correction).
+    scan_lines: also try the scan-line gain term. It is off by default: on the
+    artworks measured its profiles were far larger than lamp flicker can be, and a
+    kept profile can still swing in rows at the tile ends that no overlap sees
+    (design 2026-12-07, outcome).
     Raises PhotometricRefused (nothing written) or eval_context.RunError."""
     t0 = time.time()
 
@@ -897,20 +926,22 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
         raise PhotometricRefused("correction would not improve held-out consistency ("
                                  f"{_pct(cv['before']['robust_sigma']['all'])} -> "
                                  f"{_pct(cv['after']['robust_sigma']['all'])})")
-    step("fitting scan-line gains")
-    cv_lines = {f: cross_validate(samples, h, w, tiles, wl, use_field=fallback is None,
-                                  floor=floor, lines=f) for f in LINE_FORMS}
-    candidates, stripe = line_candidates(cv, cv_lines), {}
-    if candidates:
-        step("checking the scan-line gains for stripes (each neighbour pair held out)")
-        stripe = {f: stripe_check(samples, h, w, tiles, wl, fallback is None, f, floor=floor)
-                  for f in candidates}
-    form = choose_line_term(cv, cv_lines, stripe)
-    lines_info = {"kept": False, "form": None, "bin_lines": LINE_BIN,
+    lines_info = {"tried": bool(scan_lines), "kept": False, "form": None, "bin_lines": LINE_BIN,
                   "heldout_all_without": cv["after"]["robust_sigma"]["all"],
-                  "heldout_all_with": {f: c["after"]["robust_sigma"]["all"]
-                                       for f, c in cv_lines.items()},
-                  "stripe_check": stripe}
+                  "heldout_all_with": {}, "stripe_check": {}}
+    candidates, stripe, form = [], {}, None
+    if scan_lines:                                 # opt-in (design 2026-12-07, outcome)
+        step("fitting scan-line gains")
+        cv_lines = {f: cross_validate(samples, h, w, tiles, wl, use_field=fallback is None,
+                                      floor=floor, lines=f) for f in LINE_FORMS}
+        candidates = line_candidates(cv, cv_lines)
+        if candidates:
+            step("checking the scan-line gains for stripes (each neighbour pair held out)")
+            stripe = {f: stripe_check(samples, h, w, tiles, wl, fallback is None, f, floor=floor)
+                      for f in candidates}
+        form = choose_line_term(cv, cv_lines, stripe)
+        lines_info.update(heldout_all_with={f: c["after"]["robust_sigma"]["all"]
+                                            for f, c in cv_lines.items()}, stripe_check=stripe)
     if form is not None:
         lined = with_line_gains(model, fit_line_gains(samples, model, h, floor=floor, form=form),
                                 form)
@@ -961,7 +992,9 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
     sc = stripe.get(shown) if shown else None
     stripe_txt = (f"; stripe check {_pct(sc['heldout_all_without'])} -> "
                   f"{_pct(sc['heldout_all_with'])} ({sc['pairs']} pairs held out)") if sc else ""
-    if lines_info["kept"]:
+    if not lines_info["tried"]:
+        print("  scan-line gains: off (--scan-lines tries them)")
+    elif lines_info["kept"]:
         print(f"  scan-line gains: used ({lines_info['form']}), held-out "
               f"{_pct(lines_info['heldout_all_without'])} -> "
               f"{_pct(lines_info['heldout_all_with'][lines_info['form']])}{stripe_txt}")
@@ -989,9 +1022,12 @@ def main(argv=None):
     ap.add_argument("--ortho", help="ortho image (overrides the run's provenance)")
     ap.add_argument("--no-blend", action="store_true",
                     help="write the gains-only correction (no fading across the overlaps)")
+    ap.add_argument("--scan-lines", action="store_true",
+                    help="also try a brightness profile along each tile's scan lines (lamp "
+                         "flicker); kept only if it passes the held-out and stripe checks")
     args = ap.parse_args(argv)
     try:
-        run(args.run, args.tiles, args.ortho, blend=not args.no_blend)
+        run(args.run, args.tiles, args.ortho, blend=not args.no_blend, scan_lines=args.scan_lines)
         return 0
     except (RunError, PhotometricRefused) as e:
         print(f"error: {e}", file=sys.stderr)

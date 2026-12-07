@@ -376,16 +376,26 @@ def test_choose_line_term_needs_both_held_out_tests():
 def test_stripe_check_confirms_real_drift():
     s = _noisy(_seen_through(_layout_samples(GRID3), _drift))
     r = stripe_check(s, 512, 512, NAMES9, WL4, True, "flat")
-    assert r["pairs"] == 20 and _gain(r) > 0.25                     # prototype: +51 %
+    assert r["pairs"] == 20 and r["pairs_skipped"] == 0 and _gain(r) > 0.25   # prototype: +51 %
 
 
 def test_stripe_check_rejects_a_ramp_only_one_neighbour_sees():
     s = _noisy(_seen_through(_layout_samples(STRIP3), _one_side_ramp(0, "right")))
     names = ["t0", "t1", "t2"]
-    cv0 = cross_validate(s, 512, 512, names, WL4, True)["after"]["robust_sigma"]["all"]
-    cv1 = cross_validate(s, 512, 512, names, WL4, True, lines="flat")["after"]["robust_sigma"]["all"]
+    without = cross_validate(s, 512, 512, names, WL4, True)
+    with_ = {"flat": cross_validate(s, 512, 512, names, WL4, True, lines="flat")}
+    cv0, cv1 = without["after"]["robust_sigma"]["all"], with_["flat"]["after"]["robust_sigma"]["all"]
     assert (cv0 - cv1) / cv0 > LINE_MIN_GAIN                        # the checkerboard is fooled
-    assert _gain(stripe_check(s, 512, 512, names, WL4, True, "flat")) < LINE_MIN_GAIN
+    stripe = {"flat": stripe_check(s, 512, 512, names, WL4, True, "flat")}
+    assert choose_line_term(without, with_, stripe) is None
+
+
+def test_stripe_check_skips_pairs_that_would_cut_a_tile_off():
+    gains = np.array([0.0, 0.25, -0.2])          # in a single row every pair is the only link
+    s = _seen_through(_layout_samples(STRIP3),
+                      lambda t, x, y: np.outer(gains[np.asarray(t)], np.ones(SHAPE.size)))
+    r = stripe_check(s, 512, 512, ["t0", "t1", "t2"], WL4, True, "flat")
+    assert r["pairs"] == 0 and r["pairs_skipped"] == 2 and r["heldout_all_with"] is None
 
 
 def test_stripe_check_rejects_a_sheen_on_one_side_of_a_tile():

@@ -51,6 +51,7 @@ def test_cli_corrects_run(tmp_path, stitched_photo_hsi_run, capsys):
     assert c["BLOCK"] == 8 and c["FLOOR"] == 0.004 and c["MIN_BLOCKS"] == 200
     assert c["BLEND_SIGMA"] == 4.0 and c["LINE_BIN"] == 8
     assert c["STRIPE_MIN_BLOCKS"] == 30
+    assert "zero mean per tile; their slopes average to zero over the tiles" in block["gauge"]
     out = capsys.readouterr().out
     assert "held-out mismatch" in out and "inter-tile spectral angle" in out
 
@@ -308,8 +309,9 @@ def test_stitch_reports_correction_and_evaluation_as_stages(tmp_path, capsys):
     assert [i for i, _, _ in calls] == sorted(i for i, _, _ in calls)
     photo = [m for i, _, m in calls if i == 7]
     assert len(photo) >= 5 and all(m.startswith("photometric correction") for m in photo)
-    for step in ("sampling", "fitting", "cross-validating", "scan-line", "blending", "writing"):
+    for step in ("sampling", "fitting", "cross-validating", "blending", "writing"):
         assert any(step in m for m in photo), step
+    assert not any("scan-line" in m for m in photo)          # opt-in, off in the stitch
     assert [m for i, _, m in calls if i == 8] == ["evaluation"]
     out = capsys.readouterr().out
     assert "[7/8] photometric correction" in out and "[8/8] evaluation" in out
@@ -380,9 +382,10 @@ def test_failure_applying_the_blend_writes_the_gains_only_correction(
 
 def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_run):
     run = _copy(stitched_flicker_hsi_run, tmp_path)
-    block = photometric.run(run)
+    assert photometric.main(["--run", str(run), "--scan-lines"]) == 0
+    block = _report(run)["photometric"]
     lg = block["line_gains"]
-    assert lg["kept"] is True and lg["form"] == "flat"
+    assert lg["tried"] is True and lg["kept"] is True and lg["form"] == "flat"
     assert lg["heldout_all_with"]["flat"] < (1 - photometric.LINE_MIN_GAIN) * lg["heldout_all_without"]
     sc = lg["stripe_check"]["flat"]
     assert sc["pairs"] >= 4
@@ -408,15 +411,25 @@ def test_line_term_needs_the_stripe_check(tmp_path, stitched_flicker_hsi_run, mo
     flat = {"heldout_all_without": 0.05, "heldout_all_with": 0.05, "pairs": 4,
             "worst_pair": None, "worst_pair_without": None, "worst_pair_with": None}
     monkeypatch.setattr(photometric, "stripe_check", lambda *a, **kw: dict(flat))
-    block = photometric.run(run)
+    block = photometric.run(run, scan_lines=True)
     assert block["line_gains"]["kept"] is False and "flat" in block["line_gains"]["stripe_check"]
     assert PhotometricModel.from_dict(block).lines is None
 
 
+def test_scan_line_term_is_off_by_default(tmp_path, stitched_flicker_hsi_run, capsys):
+    run = _copy(stitched_flicker_hsi_run, tmp_path)
+    block = photometric.run(run)
+    lg = block["line_gains"]
+    assert lg["tried"] is False and lg["kept"] is False
+    assert lg["heldout_all_with"] == {} and lg["stripe_check"] == {}
+    assert PhotometricModel.from_dict(block).lines is None
+    assert "--scan-lines" in capsys.readouterr().out
+
+
 def test_line_term_is_dropped_without_flicker(tmp_path, stitched_photo_hsi_run):
     run = _copy(stitched_photo_hsi_run, tmp_path)
-    lg = photometric.run(run)["line_gains"]
-    assert lg["kept"] is False and "profiles" not in lg
+    lg = photometric.run(run, scan_lines=True)["line_gains"]
+    assert lg["tried"] is True and lg["kept"] is False and "profiles" not in lg
     assert PhotometricModel.from_dict(_report(run)["photometric"]).lines is None
 
 
@@ -425,7 +438,7 @@ def test_implausible_line_gains_are_dropped(tmp_path, stitched_flicker_hsi_run, 
     real = photometric.plausible
     monkeypatch.setattr(photometric, "plausible",
                         lambda m, h, w: m.lines is None and real(m, h, w))
-    block = photometric.run(run)
+    block = photometric.run(run, scan_lines=True)
     assert block["line_gains"]["kept"] is False
     assert any("scan-line" in w for w in block["warnings"])
 
