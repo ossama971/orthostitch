@@ -50,6 +50,7 @@ def test_cli_corrects_run(tmp_path, stitched_photo_hsi_run, capsys):
     assert c["GAIN_RANGE"] == pytest.approx([1 / 3, 3.0]) and c["N_SHAPES"] == 2
     assert c["BLOCK"] == 8 and c["FLOOR"] == 0.004 and c["MIN_BLOCKS"] == 200
     assert c["BLEND_SIGMA"] == 4.0 and c["LINE_BIN"] == 8
+    assert c["STRIPE_MIN_BLOCKS"] == 30
     out = capsys.readouterr().out
     assert "held-out mismatch" in out and "inter-tile spectral angle" in out
 
@@ -383,6 +384,9 @@ def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_
     lg = block["line_gains"]
     assert lg["kept"] is True and lg["form"] == "flat"
     assert lg["heldout_all_with"]["flat"] < (1 - photometric.LINE_MIN_GAIN) * lg["heldout_all_without"]
+    sc = lg["stripe_check"]["flat"]
+    assert sc["pairs"] >= 4
+    assert sc["heldout_all_with"] < (1 - photometric.LINE_MIN_GAIN) * sc["heldout_all_without"]
     model = PhotometricModel.from_dict(block)
     y_all = np.arange(TILE_H, dtype=float)
     truth = FLICKER_TRUTH["amplitude"] * np.sin(2 * np.pi * y_all / FLICKER_TRUTH["period_lines"])
@@ -397,6 +401,16 @@ def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_
     assert hi - lo > 0.9 * TILE_H
     assert np.corrcoef(got, truth[lo:hi + 1])[0, 1] > 0.98
     assert np.abs(got - truth[lo:hi + 1]).max() < 0.03
+
+
+def test_line_term_needs_the_stripe_check(tmp_path, stitched_flicker_hsi_run, monkeypatch):
+    run = _copy(stitched_flicker_hsi_run, tmp_path)
+    flat = {"heldout_all_without": 0.05, "heldout_all_with": 0.05, "pairs": 4,
+            "worst_pair": None, "worst_pair_without": None, "worst_pair_with": None}
+    monkeypatch.setattr(photometric, "stripe_check", lambda *a, **kw: dict(flat))
+    block = photometric.run(run)
+    assert block["line_gains"]["kept"] is False and "flat" in block["line_gains"]["stripe_check"]
+    assert PhotometricModel.from_dict(block).lines is None
 
 
 def test_line_term_is_dropped_without_flicker(tmp_path, stitched_photo_hsi_run):

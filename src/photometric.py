@@ -76,6 +76,7 @@ LINE_BIN = 8               # sensor rows between profile nodes
 LINE_SMOOTH = 0.05         # second-difference smoothing, relative to the data weight
 LINE_RIDGE = 1e-3          # ridge, relative: rows no overlap sees stay at 0
 LINE_MIN_GAIN = 0.05       # keep the profiles only if held-out mismatch drops >= 5 % (relative)
+STRIPE_MIN_BLOCKS = 30     # stripe check: a neighbour pair is held out only with this many blocks
 
 MODEL_VERSION = 3          # 1 (to 2026-12-05): no linear camera terms; 2 (to 2026-12-06):
 #                            no scan-line gains, no blending
@@ -481,17 +482,73 @@ def with_line_gains(model, lines, form, bin_lines=None):
                    line_bin=LINE_BIN if bin_lines is None else int(bin_lines))
 
 
-def choose_line_term(cv_without, cv_with):
-    """The scan-line form to keep: the one with the lowest held-out mismatch,
-    if it is at least LINE_MIN_GAIN (relative) below the mismatch without
-    profiles; otherwise None."""
+def stripe_check(samples, h, w, tiles, wavelengths, use_field, form, floor=FLOOR):
+    """The scan-line profiles' stripe check (design 2026-12-07): each neighbour
+    pair with at least STRIPE_MIN_BLOCKS blocks is held out in turn, the gain
+    model and the profiles (`form`) are refitted on all other blocks, and the
+    pair's residuals without and with those profiles are pooled over the pairs.
+    A real scan-line gain is the same for every neighbour that sees those rows,
+    so it carries over to the held-out pair; a profile learned from something
+    local in one overlap does not. Returns the pooled held-out mismatch (all
+    bands) without/with, the number of pairs held out, and the pair that got
+    worst (None values when no pair could be held out)."""
+    T = len(tiles)
+    key = np.minimum(samples.ti, samples.tj) * T + np.maximum(samples.ti, samples.tj)
+    D, valid = _log_ratio(samples, floor)
+    r0, r1 = np.zeros_like(D), np.zeros_like(D)
+    c0i, c0j = np.zeros_like(samples.mi), np.zeros_like(samples.mj)
+    c1i, c1j = np.zeros_like(samples.mi), np.zeros_like(samples.mj)
+    held = np.zeros(samples.n, bool)
+    pairs, worst = 0, None
+    for k in np.unique(key):
+        m = key == k
+        if m.sum() < STRIPE_MIN_BLOCKS:
+            continue
+        model, _ = fit(samples, h, w, tiles, wavelengths, use_field, rows=~m, floor=floor)
+        lined = with_line_gains(model, fit_line_gains(samples, model, h, rows=~m, floor=floor,
+                                                      form=form), form)
+        a, b = _residuals(samples, model, floor), _residuals(samples, lined, floor)
+        r0[m], c0i[m], c0j[m] = a[0][m], a[2][m], a[3][m]
+        r1[m], c1i[m], c1j[m] = b[0][m], b[2][m], b[3][m]
+        held |= m
+        pairs += 1
+        s0 = _stats(a[0][m], valid[m], a[2][m], a[3][m], wavelengths)["robust_sigma"]["all"]
+        s1 = _stats(b[0][m], valid[m], b[2][m], b[3][m], wavelengths)["robust_sigma"]["all"]
+        if s0 is not None and s1 is not None and (worst is None or s1 - s0 > worst[2] - worst[1]):
+            worst = ([tiles[int(k // T)], tiles[int(k % T)]], s0, s1)
+    out = {"heldout_all_without": None, "heldout_all_with": None, "pairs": pairs,
+           "worst_pair": None, "worst_pair_without": None, "worst_pair_with": None}
+    if held.any():
+        out["heldout_all_without"] = _stats(r0[held], valid[held], c0i[held], c0j[held],
+                                            wavelengths)["robust_sigma"]["all"]
+        out["heldout_all_with"] = _stats(r1[held], valid[held], c1i[held], c1j[held],
+                                         wavelengths)["robust_sigma"]["all"]
+    if worst is not None:
+        out["worst_pair"], out["worst_pair_without"], out["worst_pair_with"] = worst
+    return out
+
+
+def line_candidates(cv_without, cv_with):
+    """The scan-line forms whose checkerboard held-out mismatch is at least
+    LINE_MIN_GAIN (relative) below the mismatch without profiles, best first."""
     base = cv_without["after"]["robust_sigma"]["all"]
+    if base is None or not base > 0:
+        return []
     scores = {f: cv["after"]["robust_sigma"]["all"] for f, cv in cv_with.items()}
-    scores = {f: v for f, v in scores.items() if v is not None}
-    if not scores or base is None or not base > 0:
-        return None
-    best = min(scores, key=scores.get)
-    return best if (base - scores[best]) / base >= LINE_MIN_GAIN else None
+    ok = [f for f, v in scores.items() if v is not None and (base - v) / base >= LINE_MIN_GAIN]
+    return sorted(ok, key=scores.get)
+
+
+def choose_line_term(cv_without, cv_with, stripe):
+    """The scan-line form to keep: the best of line_candidates whose stripe check
+    (stripe: {form: stripe_check result}) also lowers the held-out mismatch by
+    at least LINE_MIN_GAIN; otherwise None."""
+    for f in line_candidates(cv_without, cv_with):
+        r = stripe.get(f) or {}
+        b, a = r.get("heldout_all_without"), r.get("heldout_all_with")
+        if b is not None and a is not None and b > 0 and (b - a) / b >= LINE_MIN_GAIN:
+            return f
+    return None
 
 
 def field_conditioning(samples, h, w, n_tiles, floor=FLOOR):
@@ -758,7 +815,7 @@ def _constants():
     names = ("BLOCK", "MARGIN", "BRIGHT", "FLOOR", "FLAT_KEEP", "MAX_BLOCKS_PER_PAIR",
              "OUTLIER_FRAC", "CV_CELL", "N_SHAPES", "GAIN_RANGE", "MIN_PAIRS", "MIN_BLOCKS",
              "FIELD_MIN_CONDITION", "TILT_MIN_SPREAD", "LINE_BIN", "LINE_SMOOTH", "LINE_RIDGE",
-             "LINE_MIN_GAIN")
+             "LINE_MIN_GAIN", "STRIPE_MIN_BLOCKS")
     g = globals()
     out = {n: list(g[n]) if isinstance(g[n], tuple) else g[n] for n in names}
     return {**out, **photometric_blend.constants()}
@@ -843,11 +900,17 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
     step("fitting scan-line gains")
     cv_lines = {f: cross_validate(samples, h, w, tiles, wl, use_field=fallback is None,
                                   floor=floor, lines=f) for f in LINE_FORMS}
-    form = choose_line_term(cv, cv_lines)
+    candidates, stripe = line_candidates(cv, cv_lines), {}
+    if candidates:
+        step("checking the scan-line gains for stripes (each neighbour pair held out)")
+        stripe = {f: stripe_check(samples, h, w, tiles, wl, fallback is None, f, floor=floor)
+                  for f in candidates}
+    form = choose_line_term(cv, cv_lines, stripe)
     lines_info = {"kept": False, "form": None, "bin_lines": LINE_BIN,
                   "heldout_all_without": cv["after"]["robust_sigma"]["all"],
                   "heldout_all_with": {f: c["after"]["robust_sigma"]["all"]
-                                       for f, c in cv_lines.items()}}
+                                       for f, c in cv_lines.items()},
+                  "stripe_check": stripe}
     if form is not None:
         lined = with_line_gains(model, fit_line_gains(samples, model, h, floor=floor, form=form),
                                 form)
@@ -894,14 +957,18 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
           f"{_pct(a['robust_sigma']['all'])}")
     print(f"  inter-tile spectral angle {_deg(b['sam_median_deg'])} -> "
           f"{_deg(a['sam_median_deg'])} (median)")
+    shown = lines_info["form"] or (candidates[0] if candidates else None)
+    sc = stripe.get(shown) if shown else None
+    stripe_txt = (f"; stripe check {_pct(sc['heldout_all_without'])} -> "
+                  f"{_pct(sc['heldout_all_with'])} ({sc['pairs']} pairs held out)") if sc else ""
     if lines_info["kept"]:
         print(f"  scan-line gains: used ({lines_info['form']}), held-out "
               f"{_pct(lines_info['heldout_all_without'])} -> "
-              f"{_pct(lines_info['heldout_all_with'][lines_info['form']])}")
+              f"{_pct(lines_info['heldout_all_with'][lines_info['form']])}{stripe_txt}")
     else:
         tried = [v for v in lines_info["heldout_all_with"].values() if v is not None]
         print(f"  scan-line gains: not used (held-out {_pct(lines_info['heldout_all_without'])} "
-              f"-> {_pct(min(tried) if tried else None)} at best)")
+              f"-> {_pct(min(tried) if tried else None)} at best{stripe_txt})")
     if maps is not None:
         print(f"  blended the overlaps (sigma {maps.sigma:g} px)")
     if fallback:

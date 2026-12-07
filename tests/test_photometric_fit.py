@@ -335,8 +335,77 @@ def test_cross_validation_refits_the_line_gains_per_fold(monkeypatch):
     assert with_l["after"]["robust_sigma"]["all"] < without["after"]["robust_sigma"]["all"]
 
 
-def test_choose_line_term_keeps_only_clear_gains():
+# --- stripe check: each neighbour pair held out in turn (design 2026-12-07) ----------
+from photometric import STRIPE_MIN_BLOCKS, line_candidates, stripe_check  # noqa: E402
+
+STRIP3 = [(0, 0), (350, 0), (700, 0)]
+
+
+def _noisy(s, sd=0.01, seed=3):
+    rng = np.random.default_rng(seed)
+    return replace(s, mi=s.mi * np.exp(rng.normal(0, sd, s.mi.shape)),
+                   mj=s.mj * np.exp(rng.normal(0, sd, s.mj.shape)))
+
+
+def _one_side_ramp(tile, side):
+    """A sheen ramp along the rows that `tile` sees on one side of its sensor only."""
+    def log_gain(t, x, y):
+        t, x, y = np.asarray(t), np.asarray(x, float), np.asarray(y, float)
+        on = (t == tile) & ((x < 170) if side == "left" else (x > 340))
+        return np.outer(np.where(on, 0.12 * (y - 255.5) / 511.0, 0.0), np.ones(SHAPE.size))
+    return log_gain
+
+
+def _gain(r):
+    return (r["heldout_all_without"] - r["heldout_all_with"]) / r["heldout_all_without"]
+
+
+def test_choose_line_term_needs_both_held_out_tests():
     cv = lambda a: {"after": {"robust_sigma": {"all": a}}}  # noqa: E731
-    assert LINE_MIN_GAIN == 0.05
-    assert choose_line_term(cv(0.100), {"flat": cv(0.096), "shape1": cv(0.094)}) == "shape1"
-    assert choose_line_term(cv(0.100), {"flat": cv(0.097), "shape1": cv(0.0955)}) is None
+    sc = lambda b, a: {"heldout_all_without": b, "heldout_all_with": a}  # noqa: E731
+    assert LINE_MIN_GAIN == 0.05 and STRIPE_MIN_BLOCKS == 30
+    both = {"flat": cv(0.090), "shape1": cv(0.094)}
+    assert line_candidates(cv(0.100), {"flat": cv(0.097), "shape1": cv(0.094)}) == ["shape1"]
+    assert line_candidates(cv(0.100), both) == ["flat", "shape1"]
+    assert choose_line_term(cv(0.100), both, {"flat": sc(0.1, 0.09), "shape1": sc(0.1, 0.09)}) == "flat"
+    assert choose_line_term(cv(0.100), both, {"flat": sc(0.1, 0.097), "shape1": sc(0.1, 0.09)}) == "shape1"
+    assert choose_line_term(cv(0.100), both, {"flat": sc(0.1, 0.097), "shape1": sc(None, None)}) is None
+    assert choose_line_term(cv(0.100), {"flat": cv(0.097)}, {"flat": sc(0.1, 0.05)}) is None
+
+
+def test_stripe_check_confirms_real_drift():
+    s = _noisy(_seen_through(_layout_samples(GRID3), _drift))
+    r = stripe_check(s, 512, 512, NAMES9, WL4, True, "flat")
+    assert r["pairs"] == 20 and _gain(r) > 0.25                     # prototype: +51 %
+
+
+def test_stripe_check_rejects_a_ramp_only_one_neighbour_sees():
+    s = _noisy(_seen_through(_layout_samples(STRIP3), _one_side_ramp(0, "right")))
+    names = ["t0", "t1", "t2"]
+    cv0 = cross_validate(s, 512, 512, names, WL4, True)["after"]["robust_sigma"]["all"]
+    cv1 = cross_validate(s, 512, 512, names, WL4, True, lines="flat")["after"]["robust_sigma"]["all"]
+    assert (cv0 - cv1) / cv0 > LINE_MIN_GAIN                        # the checkerboard is fooled
+    assert _gain(stripe_check(s, 512, 512, names, WL4, True, "flat")) < LINE_MIN_GAIN
+
+
+def test_stripe_check_rejects_a_sheen_on_one_side_of_a_tile():
+    s = _noisy(_seen_through(_layout_samples(GRID3), _one_side_ramp(4, "left")))
+    assert _gain(stripe_check(s, 512, 512, NAMES9, WL4, True, "flat")) < 0
+
+
+def test_stripe_check_holds_out_only_pairs_with_enough_blocks(monkeypatch):
+    s = _seen_through(_layout_samples(FLICKER_LAYOUT), _flicker)
+    counts = np.unique(np.minimum(s.ti, s.tj) * 100 + np.maximum(s.ti, s.tj), return_counts=True)[1]
+    monkeypatch.setattr(photometric, "STRIPE_MIN_BLOCKS", int(counts.min()) + 1)
+    assert stripe_check(s, 512, 512, NAMES4, WL4, True, "flat")["pairs"] == counts.size - 1
+    monkeypatch.setattr(photometric, "STRIPE_MIN_BLOCKS", int(counts.max()) + 1)
+    r = stripe_check(s, 512, 512, NAMES4, WL4, True, "flat")
+    assert r["pairs"] == 0 and r["heldout_all_with"] is None and r["worst_pair"] is None
+
+
+def test_stripe_check_refits_with_the_runs_field_setting(monkeypatch):
+    s = _seen_through(_layout_samples(FLICKER_LAYOUT), _flicker)
+    seen, real = [], photometric.fit
+    monkeypatch.setattr(photometric, "fit", lambda *a, **kw: seen.append(a[5]) or real(*a, **kw))
+    stripe_check(s, 512, 512, NAMES4, WL4, False, "flat")
+    assert seen and not any(seen)
