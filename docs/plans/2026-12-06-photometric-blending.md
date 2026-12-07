@@ -1292,3 +1292,27 @@ repo, `Runs/2026-12-06_photometric-blend/measure_blend.py`.
 - [ ] **Step 4: Commit** `feat(photometric): edge-aware (guided) smoothing of the tile difference`.
 - [ ] **Step 5: Re-measure.** Plane check over the painting in `measure_blend.py`; re-run
   the 12 variants and Task 6 Steps 3–4 (choose σ, or stop and report).
+
+---
+
+### Task 6c: Back to the plain smoothing (added 2026-12-07 after the third Task 6 stop)
+
+**Finding (third stop).** With the edge-aware smoothing the fringe index got worse on all
+three artworks (σ = 4: Pedro 0.144, Inmaculada 0.104, Croke 0.089; plain 0.064, 0.105,
+0.045). The worst spots of both methods are on the gilded frames. There the tiles disagree
+by up to 2.7× (view-dependent sparkle: bright parts differ, dark parts do not); the guided
+fit follows that brightness dependence, so the map near edges carries the frame's
+structure. Inside the painting both look the same. With the plain smoothing and the plane
+check over the painting, only the fringe index fails at σ = 4.
+
+The user chose "Plain, σ = 4 (A)": the plain smoothing at σ = 4, with the fringe index
+reported as a known limit (concentrated on the gilded frames, not visible in crops). All
+other thresholds are unchanged, and the plane check stays over the painting.
+
+- [ ] **Step 1: Revert** fbdc503 (the guided smoothing and its tests; history kept).
+- [ ] **Step 2: σ = 4:** Task 6 Step 4's commit, with the CLI test's pinned value.
+- [ ] **Step 3: Re-measure** the 9 blended variants with the reverted code
+  (`VARIANTS="s4 s8 s16" run_variants.sh`, then `measure_blend.py`). The edge-aware runs'
+  logs and table move to `v1_logs/6b/` first.
+- [ ] **Step 4:** Task 6 Steps 5–7. The results note covers the fringe index as a known
+  limit, the edge-aware attempt and the frame sparkle.
