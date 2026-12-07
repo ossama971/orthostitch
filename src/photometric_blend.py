@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 from scipy import ndimage as ndi
 
-BLEND_SIGMA = 8.0          # px, scale of the smooth tile difference (design §4.3: from {4, 8, 16})
+BLEND_SIGMA = 4.0          # px, scale of the smooth tile difference (design §4.3: from {4, 8, 16}; measured 2026-12-07)
 EDGE_QUANTILE = 0.8        # pixels above this gradient quantile get no weight (misregistration)
 EDGE_MIN_GRADIENT = 0.02   # ... but only if also steeper than this (log per px): smooth areas stay
 OUTLIER_K = 3.0            # second round: |r - S| above OUTLIER_K robust sigmas gets no weight

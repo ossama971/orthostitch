@@ -49,7 +49,7 @@ def test_cli_corrects_run(tmp_path, stitched_photo_hsi_run, capsys):
     c = block["constants"]
     assert c["GAIN_RANGE"] == pytest.approx([1 / 3, 3.0]) and c["N_SHAPES"] == 2
     assert c["BLOCK"] == 8 and c["FLOOR"] == 0.004 and c["MIN_BLOCKS"] == 200
-    assert c["BLEND_SIGMA"] == 8.0 and c["LINE_BIN"] == 8
+    assert c["BLEND_SIGMA"] == 4.0 and c["LINE_BIN"] == 8
     out = capsys.readouterr().out
     assert "held-out mismatch" in out and "inter-tile spectral angle" in out
 
