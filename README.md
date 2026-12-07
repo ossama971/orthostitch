@@ -171,7 +171,10 @@ Two more steps make the corrected mosaic look like one photograph:
 - **Blending (on by default).** Where two tiles overlap, their remaining smooth
   difference in brightness and colour is faded across the overlap; fine detail
   always comes from the tile that owns the pixel, so nothing is blurred or doubled.
-  Each spectrum keeps its shape; only the tiles' leftover disagreement is averaged.
+  A spectrum in an overlap is moved towards the neighbouring tile's spectrum, never
+  further than the two tiles disagree at that spot, so its overall shape is kept but
+  not every band value. For spectral measurements use the lossless mosaic, or the
+  gains-only correction (`--no-blend`).
   `--no-blend` writes the gains-only correction instead (every pixel is then one
   measurement times a gain).
 
@@ -281,6 +284,7 @@ The *Reset to defaults* button restores all values; changes only apply to the ne
 | `<name>_rgb_vs_seam.png` | Side-by-side: pseudo-RGB preview and seam map |
 | `ortho_overlay.png` | 50 % alpha blend of the panorama warped onto the ortho (registration quality check) |
 | `<name>_pano_photocorr.bil` + `.hdr`, `<name>_pano_photocorr_rgb.png` | Optional photometrically corrected mosaic and preview (`--photometric`, hyperspectral only; not lossless) |
+| `<name>_pano_photocorr_blend.npz` | Blend maps of the corrected mosaic (when blended); keep it with the corrected mosaic, which cannot be read or reproduced without it |
 | `placement.json` | Full registration record: homographies, k₁/k₂, per-pair RMS, anchor inlier counts, per-stage timing, pano-to-ortho homography |
 
 `placement.json` is the primary diagnostic: the `"rms_px"` value per tile pair and
