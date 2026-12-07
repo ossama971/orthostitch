@@ -287,14 +287,35 @@ def test_line_gains_explain_scan_line_flicker():
     assert before > 0.02 and after < 0.3 * before
 
 
-def test_line_gains_have_zero_mean_and_slope_per_tile():
-    s = _seen_through(_layout_samples(FLICKER_LAYOUT), _flicker)
-    model, _ = fit(s, 512, 512, NAMES4, WL4)
+DRIFT_SLOPES = np.array([0.08, -0.05, 0.0, 0.06, 0.02, -0.07, 0.04, 0.0, -0.03])
+NAMES9 = [f"t{i}" for i in range(9)]
+
+
+def _drift(t, x, y):
+    """Achromatic brightness drift along each tile's scan (sensor rows), its own slope per tile."""
+    t, y = np.asarray(t), np.asarray(y, float)
+    return np.outer(DRIFT_SLOPES[t] * (y - 255.5) / 511.0, np.ones(SHAPE.size))
+
+
+def test_line_gains_follow_per_tile_drift():
+    s = _seen_through(_layout_samples(GRID3), _drift)
+    model, _ = fit(s, 512, 512, NAMES9, WL4)
+    before = mismatch(s, WL4, model)["robust_sigma"]["all"]
+    lined = with_line_gains(model, fit_line_gains(s, model, 512, form="flat"), "flat")
+    assert before > 0.015 and mismatch(s, WL4, lined)["robust_sigma"]["all"] < 0.5 * before
+
+
+def test_line_gains_have_zero_mean_per_tile_and_no_common_slope():
+    s = _seen_through(_layout_samples(GRID3), _drift)
+    model, _ = fit(s, 512, 512, NAMES9, WL4)
     lines = fit_line_gains(s, model, 512, form="flat")
     y = np.arange(512.0)
-    for t in range(4):
+    slopes = []
+    for t in range(9):
         p = _profile(lines, t, y)
-        assert abs(p.mean()) < 1e-10 and abs(np.polyfit(y, p, 1)[0]) < 1e-12
+        assert abs(p.mean()) < 1e-10
+        slopes.append(np.polyfit(y, p, 1)[0])
+    assert abs(np.mean(slopes)) < 1e-12 and np.ptp(slopes) * 511 > 0.05
 
 
 def test_line_gains_stay_small_without_flicker():

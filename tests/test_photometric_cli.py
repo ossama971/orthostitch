@@ -386,7 +386,7 @@ def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_
     model = PhotometricModel.from_dict(block)
     y_all = np.arange(TILE_H, dtype=float)
     truth = FLICKER_TRUTH["amplitude"] * np.sin(2 * np.pi * y_all / FLICKER_TRUTH["period_lines"])
-    truth -= np.polyval(np.polyfit(y_all, truth, 1), y_all)    # the gauge: no mean, no slope
+    truth -= truth.mean()    # the gauge: no mean per tile (the two tiles' slopes differ)
     # compare where the overlap of tiles 0 and 1 is seen, one profile node inside its blocks
     # (rows nearer a tile edge carry no block, depending on how the run registered)
     s = photometric.sample_overlaps(load_run(run))

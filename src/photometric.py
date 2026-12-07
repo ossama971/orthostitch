@@ -424,8 +424,10 @@ def _row_basis(h, n_nodes, bin_lines):
 def fit_line_gains(samples, model, h, rows=None, floor=FLOOR, form="flat", bin_lines=None):
     """Scan-line profiles (n_tiles, n_nodes) fitted to what `model` leaves in the
     overlap blocks (rows: training mask, None = all). Each tile's interpolated
-    profile has zero mean and zero slope over the sensor rows 0..h-1: those
-    belong to the tile gain and to the shared camera terms."""
+    profile has zero mean over the sensor rows 0..h-1 (the mean belongs to the
+    tile gain). The tiles' slopes may differ, but they average to zero: a slope
+    common to all tiles is the camera-frame field's linear v-term, while the
+    differences between tiles are seen by the overlaps (design 2026-12-07)."""
     import scipy.sparse as sp
     bin_lines = LINE_BIN if bin_lines is None else int(bin_lines)
     T, N = len(model.tiles), line_nodes(h, bin_lines).size
@@ -451,12 +453,14 @@ def fit_line_gains(samples, model, h, rows=None, floor=FLOOR, form="flat", bin_l
     c_mean, c_slope = B.mean(axis=0), (yc @ B) / (yc @ yc)
     D2 = np.diff(np.eye(N), 2, axis=0)
     per_tile = (LINE_SMOOTH * (D2.T @ D2) + LINE_RIDGE * np.eye(N)
-                + 1e3 * (np.outer(c_mean, c_mean) + np.outer(c_slope, c_slope)))
+                + 1e3 * np.outer(c_mean, c_mean))
+    s_all = np.tile(c_slope, T)                           # sum of the tiles' slopes
+    reg = np.kron(np.eye(T), per_tile) + 1e3 * np.outer(s_all, s_all)
 
     def solve(weights):
         A = (X.T @ sp.diags(weights) @ X).toarray()
         m = np.trace(A) / A.shape[0] + 1e-12
-        return np.linalg.solve(A + m * np.kron(np.eye(T), per_tile), X.T @ (weights * r))
+        return np.linalg.solve(A + m * reg, X.T @ (weights * r))
 
     sol = solve(q)
     used = q > 0
@@ -465,9 +469,9 @@ def fit_line_gains(samples, model, h, rows=None, floor=FLOOR, form="flat", bin_l
         sol = solve(q * (res <= np.quantile(res[used], 1.0 - OUTLIER_FRAC)))
     lines = sol.reshape(T, N)
     nodes_c = np.arange(N) * bin_lines - (h - 1) / 2.0
-    for t in range(T):                                    # exact gauge: no mean, no slope
-        p = B @ lines[t]
-        lines[t] -= p.mean() + (yc @ p) / (yc @ yc) * nodes_c
+    common = np.mean([(yc @ (B @ lines[t])) / (yc @ yc) for t in range(T)])
+    for t in range(T):                                    # exact gauge: no mean, no common slope
+        lines[t] -= (B @ lines[t]).mean() + common * nodes_c
     return lines
 
 
