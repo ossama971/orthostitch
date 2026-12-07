@@ -1,5 +1,7 @@
 # Optional Photometric Correction (`photometric`) — Design
 
+> Version 3 (blending, scan-line gains): see `2026-12-06-photometric-blending-design.md`.
+
 Date: 2026-12-03
 Status: draft for approval. Implementation plan: to follow in `docs/plans/`.
 

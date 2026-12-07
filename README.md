@@ -164,11 +164,22 @@ The correction only evens out the tiles: overlaps cannot see brightness changes
 across the whole painting (room lighting, a steady ramp), so it leaves the
 large-scale brightness as captured.
 
+Two more steps make the corrected mosaic look like one photograph:
+- **Scan-line flicker.** A brightness profile along each tile's scan lines (lamp
+  flicker while the pushbroom camera scanned) is fitted too, and kept only when it
+  improves the held-out agreement between tiles.
+- **Blending (on by default).** Where two tiles overlap, their remaining smooth
+  difference in brightness and colour is faded across the overlap; fine detail
+  always comes from the tile that owns the pixel, so nothing is blurred or doubled.
+  Each spectrum keeps its shape; only the tiles' leftover disagreement is averaged.
+  `--no-blend` writes the gains-only correction instead (every pixel is then one
+  measurement times a gain).
+
 ```bash
 # stitch and correct in one go (off by default)
 python hsi_stitcher/src/stitcher.py --tiles … --ortho … --out … --name MyArtwork --photometric
 
-# or correct an existing run folder
+# or correct an existing run folder (add --no-blend for the gains-only correction)
 python hsi_stitcher/src/photometric.py --run /path/to/output
 ```
 
@@ -179,12 +190,15 @@ correction runs as an extra stage after the six of the stitch (`[7/7]`, or `[7/8
 with the evaluation as `[8/8]`), and the log and progress bar show each of its steps.
 
 - Outputs: `<name>_pano_photocorr.bil` (+ `.hdr`, whose description starts with
-  "PHOTOMETRICALLY CORRECTED (not lossless)") and `<name>_pano_photocorr_rgb.png`
-  (same contrast stretch as the lossless preview, so the two compare directly).
-- Every parameter (spectral shapes, tile amplitudes, camera-frame field, the
-  formula, cross-validated before/after diagnostics) is stored in the
-  `"photometric"` block of `placement.json`, so the correction is reproducible and
-  can be undone (to float precision).
+  "PHOTOMETRICALLY CORRECTED AND BLENDED (not lossless)", or "PHOTOMETRICALLY
+  CORRECTED (not lossless)" with `--no-blend`), `<name>_pano_photocorr_rgb.png`
+  (same contrast stretch as the lossless preview, so the two compare directly) and,
+  when blended, `<name>_pano_photocorr_blend.npz` (the blend maps).
+- Every parameter (spectral shapes, tile amplitudes, camera-frame field, scan-line
+  profiles, the formula, cross-validated before/after diagnostics) is stored in the
+  `"photometric"` block of `placement.json`, and the blend maps in their sidecar
+  file, so the correction is reproducible and can be undone (to float precision)
+  from the lossless mosaic.
 - The correction is refused, and nothing is written, when the overlaps are too
   small, the fitted gains are implausible (outside 1/3–3×), or it would not improve
   held-out consistency between tiles. A refusal never fails the stitch.
@@ -449,7 +463,9 @@ hsi_stitcher/
 │   ├── ortho.py            Ortho reference loader (caches decoded grayscale at target px)
 │   ├── photometric.py      Optional photometric correction: overlap sampling, fit,
 │   │                       guards, corrected mosaic, CLI
-│   ├── photometric_model.py  The gain model (tile gains, camera-frame field, spectral shapes)
+│   ├── photometric_model.py  The gain model (tile gains, camera-frame field, spectral shapes,
+│   │                       scan-line profiles)
+│   ├── photometric_blend.py  Blending of the overlaps (robust two-band blend maps, sidecar)
 │   ├── rthook_cv2.py       PyInstaller runtime hook (fixes cv2 recursion in bundles)
 │   └── __init__.py
 ├── tests/
