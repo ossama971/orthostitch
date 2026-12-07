@@ -3,6 +3,8 @@
 Status: approved by the user 2026-12-06 · branch `feature/photometric`
 Builds on: `docs/specs/2026-12-03-photometric-design.md` (versions 1–2).
 
+> Scan-line slopes and the stripe check (2026-12-07): see `2026-12-07-scanline-slopes-design.md`.
+
 ## 1. Intent
 
 The user wants the corrected mosaic of a hyperspectral artwork to **look like one

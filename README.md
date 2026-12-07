@@ -166,8 +166,12 @@ large-scale brightness as captured.
 
 Two more steps make the corrected mosaic look like one photograph:
 - **Scan-line flicker.** A brightness profile along each tile's scan lines (lamp
-  flicker while the pushbroom camera scanned) is fitted too, and kept only when it
-  improves the held-out agreement between tiles.
+  flicker or drift while the pushbroom camera scanned) is fitted too. Each tile may
+  have its own slope; a slope shared by all tiles belongs to the camera pattern. The
+  profiles are kept only when they improve the held-out agreement between tiles
+  twice: on held-out patches of the overlaps, and on held-out neighbours (a tile's
+  profile learned from its other neighbours must also improve its agreement with the
+  one left out, so something local to one overlap is not painted across the tile).
 - **Blending (on by default).** Where two tiles overlap, their remaining smooth
   difference in brightness and colour is faded across the overlap; fine detail
   always comes from the tile that owns the pixel, so nothing is blurred or doubled.
