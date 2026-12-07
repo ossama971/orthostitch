@@ -861,7 +861,15 @@ def run(out_dir, tiles_dir=None, ortho_path=None, status=None, blend=True):
             blend_error = f"{type(e).__name__}: {e}"
             notes.append(f"blending failed ({blend_error}); wrote the gains-only correction")
     step("writing the corrected mosaic")
-    files = write_corrected(ctx, model, maps)
+    try:
+        files = write_corrected(ctx, model, maps)
+    except Exception as e:                         # applying or saving the maps failed
+        if maps is None:
+            raise
+        blend_error = f"{type(e).__name__}: {e}"
+        notes.append(f"blending failed ({blend_error}); wrote the gains-only correction")
+        maps = None
+        files = write_corrected(ctx, model, None)
     warnings = notes + [f"tile {n} has no usable overlap; gain left at the average"
                         for n in info["unlinked_tiles"]]
     model_dict = model.to_dict()

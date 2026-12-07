@@ -354,6 +354,29 @@ def test_blend_failure_writes_the_gains_only_correction(tmp_path, stitched_photo
     assert "blending failed" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("where, exc", [("log_offset", MemoryError), ("save", OSError)])
+def test_failure_applying_the_blend_writes_the_gains_only_correction(
+        tmp_path, stitched_photo_hsi_run, monkeypatch, capsys, where, exc):
+    import envi_io
+    import photometric_blend
+    run = _copy(stitched_photo_hsi_run, tmp_path)
+    photometric.run(run, blend=False)               # an earlier gains-only correction
+
+    def boom(*a, **kw):
+        raise exc("synthetic")
+    monkeypatch.setattr(photometric_blend.BlendMaps, where, boom)
+    block = photometric.run(run)
+    assert block["blend"]["applied"] is False and exc.__name__ in block["blend"]["error"]
+    assert any("blending failed" in w for w in block["warnings"])
+    assert "blending failed" in capsys.readouterr().out
+    paths = photometric.corrected_paths(run, "HSI")
+    assert not paths["blend"].exists() and "blend" not in block["files"]
+    hdr = envi_io.read_hdr(paths["header"])
+    assert hdr["description"][0].startswith("PHOTOMETRICALLY CORRECTED (not lossless)")
+    assert photometric.corrected_problem(run, "HSI", block) is None
+    assert footprint(load_run(run), PhotometricModel.from_dict(block))["violations"] == 0
+
+
 def test_scan_line_flicker_is_corrected_and_kept(tmp_path, stitched_flicker_hsi_run):
     run = _copy(stitched_flicker_hsi_run, tmp_path)
     block = photometric.run(run)
