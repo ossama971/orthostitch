@@ -1226,3 +1226,69 @@ are unchanged.
   - **Detail → log-domain.** Σ|∇² log v|² of blended / gains-only at 650 nm, over the blend
     zone minus seams, using pixels whose 3×3 neighbourhood is above FLOOR. Pass within
     [0.95, 1.05]. The linear ratio stays in the table for reference.
+
+### Task 6b: Edge-aware smoothing (added 2026-12-07 after the second Task 6 stop)
+
+The user chose option A of the second stop report ("Edge-aware (A)"): make the blend's
+smoothing stop at strong edges, so each side keeps its own correction, and measure the
+plane check over the painting only; then re-measure and choose σ. All thresholds are
+unchanged.
+
+**Finding (second stop).** Near a strong edge, each side took 0.5–0.64 of the other
+side's correction (corr 0.72–0.83). The tiles' disagreement r differs by material (gilded
+frame vs dark background), and a spatial-only normalised convolution mixes the two within
+about σ px.
+
+**Method: guided normalised convolution** (a local fit in the guide, after the guided
+filter, adapted to weights and the coarse grid).
+- Per bin and band, a Gaussian-weighted least-squares fit of the weighted pixels (weights
+  m: valid, not a strong edge, not an outlier): r ~ a + c·g + p·u + q·v, with u, v the
+  offset from the bin centre. The offset moments come from Gaussian-derivative filters of
+  the same bin sums; the 3×3 centred system is solved in closed form.
+  - The plane (p, q) keeps a smooth slope of r from being read as a step at a guide edge.
+    Without it, a guide-only fit turns a slope β into a step of about 1.6·β·σ at every
+    strong edge.
+  - S(p) = a(p) + c(p)·g′(p), with a and c read back bilinearly.
+- g′ is the pixel's guide clamped to the range of weighted guide values within 3σ (bin
+  min/max, then a min/max filter), so masked cracks and highlights are not extrapolated.
+- Where two materials meet, the fit passes through both and each side reads its own r.
+  Where the guide is flat (var(g) ≪ `GUIDE_EPS`), c → 0.
+- `GUIDE_EPS = 1e-4` log² units (a guide std of 1 %): at a 10 % step the leak is about 2 %
+  of the step. `SLOPE_RIDGE = 0.01` of a full window's spread keeps thin slivers stable.
+- Fallback (thin support): the plain normalised convolution at 4σ (c = 0), as before.
+- The guide is the pair's existing one (log of the band mean of both tiles), centred on its
+  median. Pixels without a guide get no weight, and the median.
+- Cost: 14 filters per band and fitting round instead of 2, on the coarse grid. Measured on
+  Pedro at σ = 4: blend 61 s, was 34 s.
+- Rejected: a bilateral grid (range layers: about 10–30× the smoothing's time and memory);
+  segment-wise smoothing (strong-edge masks rarely close, so it leaks around edge ends).
+- Limit, by construction: the map is stored every grid_for(σ) = σ/2 px and applied
+  bilinearly, so a step at an edge becomes a ramp of at most σ/2 px (was about 2σ).
+
+**Plane check → over the painting.** Fit the plane of ō over owned pixels inside the ortho
+reference's footprint (the ortho image's rectangle mapped into the mosaic with the run's
+`pano_to_ortho_H`), and evaluate it at the corners of those pixels' bounding box. Pass
+within [0.98, 1.02] (unchanged). On Pedro and Croke the footprint covers the whole mosaic,
+so the check is as before; on Inmaculada it leaves out the backdrop (13 % of owned pixels).
+The canvas-wide value stays in the table for reference.
+
+**Files:** `src/photometric_blend.py`, `tests/test_photometric_blend.py`; outside the
+repo, `Runs/2026-12-06_photometric-blend/measure_blend.py`.
+
+- [ ] **Step 1: Failing tests** (`tests/test_photometric_blend.py`):
+  - `test_smoothing_keeps_each_side_of_a_strong_edge`: dark/bright guide step with an r
+    step (0 / 0.1) at the same place → |S − r| ≤ 0.01 at ≥ 2 px from the edge.
+  - `test_blend_map_keeps_each_side_of_a_material_edge`: two tiles, a material edge across
+    the overlap with material-dependent disagreement → in the stored map, on each side,
+    |mean at 1..σ px − mean at 2σ..3σ px| ≤ 0.15 of the step.
+  - `test_smoothing_does_not_extrapolate_at_a_masked_crack`: a thin dark crack next to the
+    material edge → S at the crack within the two sides' r (± 0.005).
+  - Guard: `test_smoothing_ignores_texture_the_tiles_agree_on`: textured guide, smooth r →
+    no texture in S.
+  - Update: Gaussian calls 6 → 30 (14 per fitting round, 2 for the plain fallback), each
+    still ≤ 1/4 of the pixels.
+- [ ] **Step 2: Implement** in `robust_smooth` (same signature and return value).
+- [ ] **Step 3: Run** the blend tests, then `python3 -m pytest -q -p no:cacheprovider`.
+- [ ] **Step 4: Commit** `feat(photometric): edge-aware (guided) smoothing of the tile difference`.
+- [ ] **Step 5: Re-measure.** Plane check over the painting in `measure_blend.py`; re-run
+  the 12 variants and Task 6 Steps 3–4 (choose σ, or stop and report).
