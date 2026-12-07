@@ -9,8 +9,9 @@ overlap. For every tile t the blend map is
     o_t(p, b) = sum_{u != t} W_u(p) * S[log C_t - log C_u](p, b)
 
 with C the gains-corrected canvas images, W the normalised feather weights
-(distance to each footprint's edge) and S a robust, edge-aware smoothing that
-keeps misregistration spikes at strong edges out of the blend (no halos).
+(distance to each footprint's edge) and S a robust, edge-aware smoothing:
+misregistration spikes at strong edges stay out of the blend (no halos), and
+each side of a strong edge keeps its own value (no fringes).
 The maps are stored on a coarse canvas grid; the corrected pixel of tile t is
 its gains-corrected value times exp(-o_t), with o_t the bilinear interpolation
 of the stored grid, so what is stored is exactly what is applied.
@@ -35,6 +36,8 @@ FALLBACK_SCALE = 4.0       # fallback scale, in units of sigma
 BLEND_QUANTUM = 2.0 ** -12  # log units (0.024 %): stored offsets are integer multiples of this
 BAND_CHUNK = 16            # bands smoothed at a time (bounds the working set per pair)
 QUANTUM_MAX = 32767         # ... within the int16 range (|offset| <= 8 log units)
+GUIDE_EPS = 1e-4           # log units^2: guide variance below this around a place counts as flat
+SLOPE_RIDGE = 0.01         # ridge on the plane's slopes, relative to a full window's spread
 
 
 def grid_for(sigma):
@@ -48,7 +51,8 @@ def constants():
             "EDGE_MIN_GRADIENT": EDGE_MIN_GRADIENT,
             "OUTLIER_K": OUTLIER_K, "OUTLIER_FLOOR": OUTLIER_FLOOR,
             "MIN_SUPPORT": MIN_SUPPORT, "FALLBACK_SCALE": FALLBACK_SCALE,
-            "BLEND_QUANTUM": BLEND_QUANTUM}
+            "BLEND_QUANTUM": BLEND_QUANTUM, "GUIDE_EPS": GUIDE_EPS,
+            "SLOPE_RIDGE": SLOPE_RIDGE}
 
 
 def quantize(a):
@@ -100,8 +104,11 @@ def feather_weights(footprints, boxes, canvas_shape):
     return out
 
 
-def _gauss(a, s):
-    return ndi.gaussian_filter(a, (s, s, 0), mode="constant")
+def _gauss(a, s, order=(0, 0)):
+    """Gaussian (order (0, 0)) or Gaussian-derivative filter of (ny, nx, ...) over its
+    first two axes, at scale s, zero beyond the array."""
+    rest = (0,) * (a.ndim - 2)
+    return ndi.gaussian_filter(a, (s, s) + rest, order=tuple(order) + rest, mode="constant")
 
 
 def _gradient(guide):
@@ -145,44 +152,118 @@ def strong_edges(valid_any, guide):
     return ok & (grad > edge)
 
 
+def _solve_sym3(a, b, c, d, e, f, y1, y2, y3):
+    """Solution of [[a, d, e], [d, b, f], [e, f, c]] x = y, element-wise (adjugate)."""
+    c11, c12, c13 = b * c - f * f, e * f - d * c, d * f - b * e
+    c22, c23, c33 = a * c - e * e, d * e - a * f, a * b - d * d
+    det = a * c11 + d * c12 + e * c13
+    return ((c11 * y1 + c12 * y2 + c13 * y3) / det, (c12 * y1 + c22 * y2 + c23 * y3) / det,
+            (c13 * y1 + c23 * y2 + c33 * y3) / det)
+
+
+def _guide_range(g, seen, k, radius):
+    """Per pixel, the (lo, hi) range of g over the `seen` pixels within `radius` bins
+    of its bin (lo > hi where there are none)."""
+    h, w = g.shape
+    ny, nx = -(-h // k), -(-w // k)
+
+    def extreme(fill, fn, filt):
+        a = np.pad(np.where(seen, g, fill), [(0, ny * k - h), (0, nx * k - w)],
+                   constant_values=fill)
+        b = filt(fn(a.reshape(ny, k, nx, k), axis=(1, 3)), size=2 * radius + 1, mode="constant",
+                 cval=fill)
+        return b[np.arange(h) // k][:, np.arange(w) // k]
+    return extreme(np.inf, np.min, ndi.minimum_filter), extreme(-np.inf, np.max, ndi.maximum_filter)
+
+
 def robust_smooth(r, valid, guide, sigma, strong=None):
     """Smooth field (hb, wb, nb) float32 of the log ratios r, finite everywhere.
 
-    Normalised Gaussian convolution of the valid entries, with no weight for
-    pixels at strong edges of `guide` (where 0.5-2 px misregistrations make
-    spikes) and, in a second round, for outliers. Where the support is thin
-    the scale grows by FALLBACK_SCALE; without any support the result is 0.
-    The convolution runs on bins of grid_for(sigma) px (weighted sums per bin,
-    Gaussian narrowed by the binning and the bilinear read-back), which keeps
-    its cost small at every scale; the edge and outlier weights stay per pixel.
+    Guided normalised convolution. Around every place, a Gaussian-weighted least-
+    squares fit r ~ a + c * guide + a plane in position, of the weighted pixels; the
+    smooth value at a pixel is a + c * its guide. Where two materials meet (a strong
+    edge of `guide`) the fit passes through both, so each side keeps its own value
+    instead of an average across the edge; the plane keeps a smooth slope of r from
+    being read as a step at the edge. Where the guide is flat (variance well below
+    GUIDE_EPS), c -> 0. A pixel's guide is clamped to the range of the weighted guide
+    values within 3 sigma, so masked cracks and highlights are not extrapolated.
+    Pixels at strong edges of `guide` (where 0.5-2 px misregistrations make spikes)
+    get no weight, and in a second round neither do outliers. Where the support is
+    thin, the plain normalised convolution at FALLBACK_SCALE times the scale is used;
+    without any support the result is 0. The convolutions run on bins of
+    grid_for(sigma) px (weighted sums per bin, Gaussian narrowed by the binning and the
+    bilinear read-back), which keeps their cost small at every scale; the edge and
+    outlier weights stay per pixel.
     strong: the strong-edge mask when already known (shared by band chunks)."""
     valid = np.asarray(valid, bool)
     r = np.where(valid, np.asarray(r, np.float32), np.float32(0.0))
     m = valid.astype(np.float32)
     m[strong_edges(valid.any(axis=2), guide) if strong is None else strong] = 0.0
+    guide = np.asarray(guide, np.float64)
+    known = np.isfinite(guide)
+    m[~known] = 0.0                                   # no guide, no weight
+    g0 = float(np.median(guide[known])) if known.any() else 0.0
+    g = np.where(known, guide - g0, 0.0).astype(np.float32)
     k = grid_for(sigma)
     h, w = r.shape[:2]
 
-    def smooth(mask, s):
-        """Bin-centre (value, support) of the normalised convolution at scale s px."""
+    def fit(mask, s, affine=True):
+        """Bin-centre (a, c, support) of r ~ a + c * g + p * u + q * v, weighted by mask,
+        at scale s px (u, v: column and row offset from the bin centre, in bins); a is
+        the fit at the bin centre for the median guide. The offset moments come from
+        Gaussian-derivative filters. affine False: the plain normalised convolution."""
         sb = np.sqrt(max(s * s - k * k / 4.0, 0.0)) / k
-        den = _gauss(_bin_sums(mask, k) / np.float32(k * k), sb)
-        num = _gauss(_bin_sums(mask * r, k) / np.float32(k * k), sb)
-        return num / np.maximum(den, np.float32(1e-12)), den
 
-    S, _ = smooth(m, sigma)
-    res = np.abs(r - _read_back(S, k, h, w))
+        def binned(x):
+            return _bin_sums(x, k) / np.float32(k * k)
+        bm, br = binned(mask), binned(mask * r)
+        support = _gauss(bm, sb)
+        den = np.maximum(support, np.float32(1e-12))
+        mean_r = _gauss(br, sb) / den
+        if not affine:
+            return mean_r, np.zeros_like(mean_r), support
+        mg = mask * g[..., None]
+        bg, bgg, bgr = binned(mg), binned(mg * g[..., None]), binned(mg * r)
+        s2 = np.float32(sb * sb)
+
+        def mom(b, order):                            # weighted mean of (offset^order * b)
+            return _gauss(b, sb, order) / den
+        mean_g = mom(bg, (0, 0))
+        mean_u, mean_v = s2 * mom(bm, (0, 1)), s2 * mom(bm, (1, 0))
+        ridge = np.float32(SLOPE_RIDGE * max(sb * sb, 1.0))
+        x = _solve_sym3(
+            mom(bgg, (0, 0)) - mean_g * mean_g + np.float32(GUIDE_EPS),
+            s2 * s2 * mom(bm, (0, 2)) + s2 * support / den - mean_u * mean_u + ridge,
+            s2 * s2 * mom(bm, (2, 0)) + s2 * support / den - mean_v * mean_v + ridge,
+            s2 * mom(bg, (0, 1)) - mean_g * mean_u, s2 * mom(bg, (1, 0)) - mean_g * mean_v,
+            s2 * s2 * mom(bm, (1, 1)) - mean_u * mean_v,
+            mom(bgr, (0, 0)) - mean_g * mean_r, s2 * mom(br, (0, 1)) - mean_u * mean_r,
+            s2 * mom(br, (1, 0)) - mean_v * mean_r)
+        c = x[0]
+        return mean_r - c * mean_g - x[1] * mean_u - x[2] * mean_v, c, support
+
+    lo, hi = _guide_range(g, m.max(axis=2) > 0, k, int(np.ceil(3 * sigma / k)))
+    seen = lo <= hi
+    gp = np.where(seen, np.clip(g, np.where(seen, lo, 0), np.where(seen, hi, 0)), g)
+    gp = gp.astype(np.float32)[..., None]
+
+    def at_pixels(a, c):
+        return _read_back(a, k, h, w) + _read_back(c, k, h, w) * gp
+
+    a, c, _ = fit(m, sigma)
+    res = np.abs(r - at_pixels(a, c))
     for b in range(r.shape[2]):
         mb = m[..., b] > 0
         if mb.any():
             s_b = max(1.4826 * float(np.median(res[..., b][mb])), OUTLIER_FLOOR)
             m[..., b] *= res[..., b] <= OUTLIER_K * s_b
-    S, den = smooth(m, sigma)
-    thin = den < MIN_SUPPORT
+    a, c, support = fit(m, sigma)
+    thin = support < MIN_SUPPORT
     if thin.any():
-        S2, den2 = smooth(m, sigma * FALLBACK_SCALE)
-        S = np.where(thin, np.where(den2 >= MIN_SUPPORT, S2, np.float32(0.0)), S)
-    return _read_back(S, k, h, w)
+        a2, _, support2 = fit(m, sigma * FALLBACK_SCALE, affine=False)
+        a = np.where(thin, np.where(support2 >= MIN_SUPPORT, a2, np.float32(0.0)), a)
+        c = np.where(thin, np.float32(0.0), c)
+    return at_pixels(a, c)
 
 
 @dataclass

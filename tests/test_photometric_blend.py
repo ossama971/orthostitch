@@ -97,9 +97,9 @@ def test_robust_smoothing_filters_only_the_coarse_grid(monkeypatch):
     seen = []
     real = pb._gauss
 
-    def spy(a, s):
+    def spy(a, s, *order):
         seen.append(a.shape[0] * a.shape[1])
-        return real(a, s)
+        return real(a, s, *order)
     monkeypatch.setattr(pb, "_gauss", spy)
     a, b = _images(shift=2)
     va, vb = a[:, 120:180], b[:, 120:180]
@@ -107,7 +107,71 @@ def test_robust_smoothing_filters_only_the_coarse_grid(monkeypatch):
     va[40:80, 10:50] = np.nan                               # a wide hole: the fallback runs
     valid = np.isfinite(va) & np.isfinite(vb)
     robust_smooth(np.where(valid, r, 0.0), valid, np.log((va + vb).mean(axis=2) / 2), 8.0)
-    assert len(seen) == 6 and max(seen) <= r.shape[0] * r.shape[1] / 4
+    # 14 moment filters per fitting round (2 rounds) + 2 for the plain fallback
+    assert len(seen) == 30 and max(seen) <= r.shape[0] * r.shape[1] / 4
+
+
+def _materials(shape=CANVAS, edge_row=80, crack=None):
+    """Dark background above edge_row, a bright gilded frame below. The tiles disagree
+    by 0 (log) on the background and by 0.1 on the frame: the disagreement depends on
+    the material. crack: rows (r0, r1) of a thin dark crack across the frame."""
+    y = np.mgrid[0:shape[0], 0:shape[1]][0]
+    bright = y >= edge_row
+    scene = np.where(bright, 0.6, 0.1)
+    if crack:
+        scene[crack[0]:crack[1]] *= 0.05
+    d = np.where(bright, 0.1, 0.0)[..., None]
+    s = scene[..., None] * np.array([1.0, 0.9, 0.8])
+    return [s * np.exp(d / 2), s * np.exp(-d / 2)]
+
+
+def _overlap_inputs(images):
+    a, b = images[0][:, 120:180], images[1][:, 120:180]
+    return np.log(a) - np.log(b), np.log((a + b).mean(axis=2) / 2)
+
+
+def test_smoothing_keeps_each_side_of_a_strong_edge():
+    """Where the tiles' difference steps with the material, each side keeps its own
+    value up to the edge (a plain normalised convolution averages across it)."""
+    r, guide = _overlap_inputs(_materials())
+    smooth = robust_smooth(r, np.ones(r.shape, bool), guide, 8.0)
+    away = np.abs(np.arange(r.shape[0]) - 79.5) >= 2
+    assert np.abs(smooth - r)[away].max() <= 0.01
+
+
+def test_blend_map_keeps_each_side_of_a_material_edge():
+    """In the stored map each side of the edge keeps its own offset beyond one grid
+    cell: the map is stored every grid_for(sigma) px, so at most that ramp remains."""
+    maps = _blend(_materials(), sigma=8.0)
+    rows = np.arange(40, 121)
+    o = maps.log_offset(0, rows, np.full(rows.size, 150))[:, 0]
+    dark, bright = o[rows <= 64].mean(), o[rows >= 96].mean()
+    step = bright - dark
+    assert step > 0.04                                     # tile 0 is pulled down on the frame
+    away = np.abs(rows - 79.5) >= grid_for(8.0)
+    assert np.abs(o - dark)[away & (rows < 80)].max() <= 0.1 * step
+    assert np.abs(o - bright)[away & (rows >= 80)].max() <= 0.1 * step
+
+
+def test_smoothing_does_not_extrapolate_at_a_masked_crack():
+    """A thin dark crack (no weight: strong edge) near the material edge gets an offset
+    within the range of its surroundings', not one extrapolated from the guide."""
+    r, guide = _overlap_inputs(_materials(crack=(90, 92)))
+    smooth = robust_smooth(r, np.ones(r.shape, bool), guide, 8.0)
+    assert smooth[90:92].min() >= -0.005 and smooth[90:92].max() <= 0.105
+
+
+def test_smoothing_ignores_texture_the_tiles_agree_on():
+    """Fine texture both tiles show alike leaves no texture in the smooth difference."""
+    rng = np.random.default_rng(1)
+    tex = ndi.gaussian_filter(rng.normal(size=(CANVAS[0], 60)), 1.0)
+    scene = np.exp(np.log(0.3) + 0.1 * tex / tex.std())[..., None] * np.array([1.0, 0.9, 0.8])
+    d = _diff()[:, 120:180, None]
+    r, guide = _overlap_inputs([np.pad(scene * np.exp(d / 2), ((0, 0), (120, 120), (0, 0))),
+                                np.pad(scene * np.exp(-d / 2), ((0, 0), (120, 120), (0, 0)))])
+    smooth = robust_smooth(r, np.ones(r.shape, bool), guide, 8.0)
+    inner = (slice(16, -16), slice(16, -16))
+    assert np.abs(smooth - np.repeat(d, NB, axis=2))[inner].max() < 0.01
 
 
 def test_blend_in_band_chunks_is_the_same_and_smaller(monkeypatch):
