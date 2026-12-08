@@ -1,0 +1,4 @@
+# cmd.exe needs CRLF: with LF-only line endings `goto :label` can miss its label
+*.bat text eol=crlf
+# bash stops at CR characters, so keep shell scripts LF on every checkout
+*.sh  text eol=lf
