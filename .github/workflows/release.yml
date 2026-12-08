@@ -170,11 +170,28 @@ jobs:
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 5
-        shell: pwsh
+        shell: powershell                 # Windows PowerShell: has UI Automation
         env:
           ORTHOSTITCH_SMOKE_TEST: '1'
         run: |
-          $p = Start-Process -FilePath dist\OrthoStitch\OrthoStitch.exe -Wait -PassThru
+          $p = Start-Process -FilePath dist\OrthoStitch\OrthoStitch.exe -PassThru
+          $null = $p.Handle                       # keeps ExitCode readable after exit
+          if (-not $p.WaitForExit(120000)) {
+            # still running: the app has no console, so an error shows in a dialog;
+            # print the text of every window it has open, then stop it
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+            $A = [System.Windows.Automation.AutomationElement]
+            $mine = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)
+            $any = [System.Windows.Automation.Condition]::TrueCondition
+            foreach ($w in $A::RootElement.FindAll('Children', $mine)) {
+              Write-Host "window: $($w.Current.Name)"
+              foreach ($e in $w.FindAll('Descendants', $any)) {
+                if ($e.Current.Name) { Write-Host "  $($e.Current.Name)" }
+              }
+            }
+            Stop-Process -Id $p.Id -Force
+            throw 'OrthoStitch did not exit within 2 minutes'
+          }
           if ($p.ExitCode -ne 0) { throw "OrthoStitch exited with code $($p.ExitCode)" }
 
       # after the smoke test, so the bundle checked is the bundle packaged
