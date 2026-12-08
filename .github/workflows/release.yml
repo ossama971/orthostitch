@@ -134,10 +134,6 @@ jobs:
           fi
           "$py" -m pip freeze
 
-      - name: Check the bundle's code signature
-        if: runner.os == 'macOS'
-        run: codesign --verify --deep --strict --verbose=2 dist/OrthoStitch.app
-
       - name: Required macOS
         if: runner.os == 'macOS'
         run: |
@@ -180,6 +176,11 @@ jobs:
         run: |
           $p = Start-Process -FilePath dist\OrthoStitch\OrthoStitch.exe -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "OrthoStitch exited with code $($p.ExitCode)" }
+
+      # after the smoke test, so the bundle checked is the bundle packaged
+      - name: Check the bundle's code signature
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict --verbose=2 dist/OrthoStitch.app
 
       - name: Package ${{ matrix.archive }}
         shell: bash
