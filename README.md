@@ -311,6 +311,13 @@ The *Reset to defaults* button restores all values; changes only apply to the ne
 `placement.json` is the primary diagnostic: the `"rms_px"` value per tile pair and
 the `"anchor_inliers"` count per tile tell you whether registration was reliable.
 
+Its `"provenance"` block (and the `"photometric"` block, when present) records
+`"orthostitch_version"`, the OrthoStitch that produced the run: `git describe` of the
+source tree when run from source (e.g. `v1.0.0-3-g1a2b3c4`, `-dirty` for uncommitted
+changes), or the version stamped into a packaged app when it was built (`v1.0.0` for the
+v1.0.0 release; `v<version>+nogit` if it was built without git, from the version in
+`orthostitch.spec`). `"unknown"` means neither was available.
+
 ---
 
 ## Troubleshooting
@@ -425,8 +432,9 @@ git push origin v1.0.0
 
 **Smoke test.** Started with `ORTHOSTITCH_SMOKE_TEST=1`, the app opens its main window,
 imports the modules it otherwise loads only when a feature is used (photometric
-correction, evaluation, landmark tool) and quits with exit code 0: the packaged app
-starts and is complete. To check a build of your own:
+correction, evaluation, landmark tool), prints its version and quits with exit code 0:
+the packaged app starts and is complete. A packaged app without its build-time version
+stamp fails it. To check a build of your own:
 
 ```bash
 ORTHOSTITCH_SMOKE_TEST=1 dist/OrthoStitch.app/Contents/MacOS/OrthoStitch; echo $?   # macOS

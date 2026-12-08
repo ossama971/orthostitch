@@ -766,6 +766,12 @@ def main():
     if os.environ.get("ORTHOSTITCH_SMOKE_TEST"):
         for name in ON_DEMAND_MODULES:
             importlib.import_module(name)
+        # a packaged app must know its version (stamped at build time), or its runs
+        # could not say which OrthoStitch produced them
+        version = stitcher._version()
+        print(f"OrthoStitch {version}", flush=True)
+        if getattr(sys, "frozen", False) and version == "unknown":
+            raise SystemExit("packaged app has no version stamp (see orthostitch.spec)")
         QTimer.singleShot(0, app.quit)          # one pass of the event loop, then exit 0
     sys.exit(app.exec())
 
