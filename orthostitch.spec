@@ -49,6 +49,34 @@ for pkg in ('rawpy', 'imagecodecs'):
 # scipy hidden submodules (numeric routines loaded at runtime via Cython)
 hidden += collect_submodules('scipy')
 
+# ── version ──────────────────────────────────────────────────────────────────
+# macOS bundle metadata; CFBundleShortVersionString is the app's version (the
+# release workflow checks that a release tag v<version> matches it)
+INFO_PLIST = {
+    # Enables native Retina rendering
+    'NSHighResolutionCapable': True,
+    # Allow the app to open files via Finder drag-and-drop
+    'CFBundleDocumentTypes': [
+        {
+            'CFBundleTypeName': 'Image Files',
+            'CFBundleTypeExtensions': ['tif', 'tiff', 'png', 'jpg', 'jpeg'],
+            'CFBundleTypeRole': 'Viewer',
+        }
+    ],
+    'CFBundleShortVersionString': '1.0.0',
+    'CFBundleVersion': '1.0.0',
+    # Camera / microphone usage strings are not needed; remove the
+    # entitlement if App Store submission is ever pursued.
+}
+
+# A packaged app has no git repository, so `git describe` of the tree being built
+# (e.g. "v1.0.0" on a release tag) is written into the bundle and recorded as
+# orthostitch_version in every run's placement.json (see src/appversion.py).
+sys.path.insert(0, os.path.join(SPECPATH, 'src'))
+import appversion
+datas.append((appversion.write_stamp(workpath, SPECPATH,
+                                     fallback=INFO_PLIST['CFBundleShortVersionString']), '.'))
+
 # ── Analysis ─────────────────────────────────────────────────────────────────
 a = Analysis(
     ['src/gui.py'],
@@ -59,6 +87,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=hidden + [
         'stitcher',
+        'appversion',
         'modality',
         'envi_io',
         'ortho',
@@ -134,20 +163,5 @@ if IS_MAC:
         name='OrthoStitch.app',
         icon=ICON_MAC,
         bundle_identifier='es.ugr.colorimaginglab.orthostitch',
-        info_plist={
-            # Enables native Retina rendering
-            'NSHighResolutionCapable': True,
-            # Allow the app to open files via Finder drag-and-drop
-            'CFBundleDocumentTypes': [
-                {
-                    'CFBundleTypeName': 'Image Files',
-                    'CFBundleTypeExtensions': ['tif', 'tiff', 'png', 'jpg', 'jpeg'],
-                    'CFBundleTypeRole': 'Viewer',
-                }
-            ],
-            'CFBundleShortVersionString': '1.0.0',
-            'CFBundleVersion': '1.0.0',
-            # Camera / microphone usage strings are not needed; remove the
-            # entitlement if App Store submission is ever pursued.
-        },
+        info_plist=INFO_PLIST,
     )

@@ -697,15 +697,10 @@ def _peak_rss_mb():
 
 
 def _version():
-    """`git describe` of the source tree, or "unknown" (e.g. packaged app)."""
-    import subprocess
-    try:
-        out = subprocess.run(["git", "describe", "--always", "--dirty"],
-                             cwd=os.path.dirname(os.path.abspath(__file__)),
-                             capture_output=True, text=True, timeout=5)
-        return out.stdout.strip() or "unknown"
-    except Exception:
-        return "unknown"
+    """`git describe` of the source tree, or the version stamped into a packaged app
+    at build time; "unknown" if neither is available (see appversion)."""
+    import appversion
+    return appversion.version()
 
 
 # ----------------------------------------------------------------------------
