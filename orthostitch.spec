@@ -106,7 +106,9 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # no UPX: PyInstaller uses it wherever the build machine has it (GitHub's Ubuntu
+    # runners do), so release builds would differ from local ones and start slower
+    upx=False,
     # console=False hides the black terminal window on Windows; progress/log
     # output goes to the Qt GUI instead.  Set to True only when debugging a
     # crash inside the bundle.
@@ -120,8 +122,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
-    upx_exclude=[],
+    upx=False,
     name='OrthoStitch',
 )
 

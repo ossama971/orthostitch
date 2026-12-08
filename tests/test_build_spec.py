@@ -53,3 +53,15 @@ def test_spec_excludes_heavy_unused_packages():
     missing = HEAVY_UNUSED - set(_analysis_list("excludes"))
     assert not missing, f"orthostitch.spec should exclude {sorted(missing)}"
     assert not (HEAVY_UNUSED & _top_level_imports())      # and the app truly doesn't use them
+
+
+def test_spec_never_compresses_with_upx():
+    """PyInstaller runs UPX wherever the build machine has it (GitHub's Ubuntu runners
+    do, developers' Macs usually don't), so with UPX on, a release build would differ
+    from the builds tested locally and start slower."""
+    tree = ast.parse((ROOT / "orthostitch.spec").read_text())
+    upx = [kw.value for node in ast.walk(tree)          # PyInstaller's default is off
+           if isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("EXE", "COLLECT")
+           for kw in node.keywords if kw.arg == "upx"]
+    assert all(isinstance(v, ast.Constant) and v.value is False for v in upx), \
+        "orthostitch.spec turns UPX on"
