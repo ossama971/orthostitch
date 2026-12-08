@@ -1,6 +1,8 @@
 import os
 import shutil
 
+import cv2
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -99,4 +101,28 @@ def test_view_toggle_keeps_zoom_pan_and_rotation(qapp, corrected_photo_hsi_run):
     win._refresh_views(str(corrected_photo_hsi_run), "HSI")  # a new run starts fitted
     qapp.processEvents()
     assert _view_state(viewer) == pytest.approx(fitted, abs=1.0)
+    win.close()
+
+
+@pytest.mark.parametrize("size", [(1180, 880), (1181, 877), (1023, 767)])
+def test_switching_previews_never_moves_the_view(qapp, tmp_path, size):
+    """However often lossless and corrected are switched, at any window size, the
+    view stays on the same spot (restoring it by its centre drifted ~1 px a switch)."""
+    img = (np.random.default_rng(0).random((1203, 917, 3)) * 255).astype(np.uint8)
+    cv2.imwrite(str(tmp_path / "a.png"), img)
+    cv2.imwrite(str(tmp_path / "b.png"), np.ascontiguousarray(img[..., ::-1]))
+    win = gui.MainWindow()
+    win.resize(*size)
+    win.show()
+    viewer = win.rgb_viewer
+    viewer.set_image(tmp_path / "a.png")
+    viewer.rotate(90)
+    viewer.view.zoom(2.5)
+    viewer.view.centerOn(140.0, 610.0)
+    qapp.processEvents()
+    before = _view_state(viewer)
+    for name in ["b.png", "a.png"] * 5:
+        viewer.set_image(tmp_path / name, keep_view=True)
+        qapp.processEvents()
+    assert _view_state(viewer) == pytest.approx(before, abs=0.01)
     win.close()

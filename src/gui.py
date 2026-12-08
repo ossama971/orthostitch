@@ -305,15 +305,17 @@ class ImageViewer(QWidget):
         if (keep_view and self._orig is not None and not pix.isNull()
                 and pix.size() == self._orig.size()):
             v = self.view
-            view = (v.transform(), v.mapToScene(v.viewport().rect().center()))
+            view = (v.transform(), v.horizontalScrollBar().value(),
+                    v.verticalScrollBar().value())
         else:
             self._angle = 0
         self._orig = None if pix.isNull() else pix
         self._render(view)
 
     def _render(self, view=None):
-        """Draw the (rotated) pixmap; view = (transform, scene centre) to restore,
-        None to fit."""
+        """Draw the (rotated) pixmap; view = (transform, scroll x, scroll y) to restore,
+        None to fit. The scroll positions are restored exactly: same-size images give
+        the same scene, whereas centerOn rounds and drifts ~1 px each time."""
         if self._orig is None:
             self.view._placeholder(self._placeholder)
             return
@@ -325,7 +327,8 @@ class ImageViewer(QWidget):
             self.view.fit()
         else:
             self.view.setTransform(view[0])
-            self.view.centerOn(view[1])
+            self.view.horizontalScrollBar().setValue(view[1])
+            self.view.verticalScrollBar().setValue(view[2])
 
     def rotate(self, deg):
         if self._orig is not None:
