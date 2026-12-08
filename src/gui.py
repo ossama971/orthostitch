@@ -7,9 +7,10 @@ Layout is a flexible 2x2 grid (draggable splitters, scrollable):
 Each result viewer supports zoom (wheel / buttons), pan (drag), rotate, fit and
 1:1. An "Advanced..." dialog exposes the registration thresholds.
 
-Run:  python hsi_stitcher/gui.py
+Run:  python src/gui.py
 """
 
+import importlib
 import os
 import sys
 import traceback
@@ -18,7 +19,7 @@ from pathlib import Path
 # make sibling modules importable whether launched as a script or a module
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF, QSize
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF, QSize, QTimer
 from PyQt6.QtGui import QPixmap, QFont, QTransform, QPainter, QColor, QImageReader
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QLineEdit, QPushButton, QToolButton,
@@ -737,6 +738,14 @@ class DropLineEdit(QLineEdit):
             break
 
 
+# Modules the app imports only when a feature is used (photometric correction,
+# evaluation and its figures, landmark tool). With ORTHOSTITCH_SMOKE_TEST=1 the app
+# imports them once its window is open, then quits with exit code 0: the release
+# workflow runs this on every packaged app to show they were bundled.
+ON_DEMAND_MODULES = ("photometric", "evaluate", "eval_photometric", "eval_figures",
+                     "landmarks_tool", "scipy.sparse", "matplotlib.backends.backend_agg")
+
+
 def main():
     QImageReader.setAllocationLimit(0)          # allow large result PNGs (we downscale on read)
     app = QApplication(sys.argv)
@@ -744,6 +753,10 @@ def main():
     app.setFont(QFont("-apple-system", 13))
     win = MainWindow()
     win.show()
+    if os.environ.get("ORTHOSTITCH_SMOKE_TEST"):
+        for name in ON_DEMAND_MODULES:
+            importlib.import_module(name)
+        QTimer.singleShot(0, app.quit)          # one pass of the event loop, then exit 0
     sys.exit(app.exec())
 
 
