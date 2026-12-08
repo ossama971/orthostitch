@@ -71,10 +71,14 @@ else
         echo "    macOS bundle: dist/OrthoStitch.app"
         echo ""
         echo "    To run:  open dist/OrthoStitch.app"
-        echo ""
-        echo "    NOTE: macOS Gatekeeper will block unsigned apps. Right-click →"
-        echo "    Open → Open to bypass on first launch, or sign with:"
-        echo "      codesign --deep --force --sign - dist/OrthoStitch.app"
+        if ! codesign --verify --deep --strict dist/OrthoStitch.app 2>/dev/null; then
+            echo ""
+            echo "    WARNING: the bundle's code signature is not valid, so copies of it"
+            echo "    may not open on other Macs. This happens when the project is in an"
+            echo "    iCloud-synced folder (e.g. Desktop or Documents): iCloud tags the"
+            echo "    bundle with Finder info that codesign refuses. The app runs on this"
+            echo "    Mac; to share it, build from a folder outside iCloud."
+        fi
     else
         echo ""
         echo "    To run:  ./dist/OrthoStitch/OrthoStitch"
