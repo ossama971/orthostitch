@@ -1,0 +1,282 @@
+# Release builds of OrthoStitch for macOS, Windows and Linux.
+#
+#   push of a tag v*     runs the test suite, builds the app on all three platforms
+#                        with the repo's own build_app.sh / build_app.bat, smoke-tests
+#                        each packaged app, and publishes a GitHub Release for the tag
+#                        with OrthoStitch-mac.zip, OrthoStitch-win.zip and
+#                        OrthoStitch-linux.tar.gz attached
+#   manual run           dry run (Actions tab > Release > Run workflow): the same
+#                        tests, builds and checks; the three archives are kept as
+#                        workflow artifacts and no release is created
+#
+# GitHub offers "Run workflow" only once this file is on the default branch.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: '3.11'
+  # Qt's system libraries on Linux (xcb platform plugin, OpenGL, fonts): PyQt6 needs
+  # them to import, and PyInstaller bundles the ones a desktop may lack
+  QT_LINUX_LIBS: >-
+    libegl1 libgl1 libopengl0 libglib2.0-0 libfontconfig1 libdbus-1-3
+    libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb-cursor0 libxcb-icccm4
+    libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0
+    libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1
+
+jobs:
+  test:
+    name: Test suite
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the app version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n "s/.*'CFBundleShortVersionString': *'\([^']*\)'.*/\1/p" orthostitch.spec)
+          echo "orthostitch.spec says $version, the tag is $GITHUB_REF_NAME"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error file=orthostitch.spec::tag $GITHUB_REF_NAME does not match CFBundleShortVersionString $version"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Qt's system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $QT_LINUX_LIBS
+
+      - name: Install the dependencies
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Run the tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q -p no:cacheprovider
+
+  build:
+    name: Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            os: macos-latest              # Apple Silicon (arm64)
+            archive: OrthoStitch-mac.zip
+            top: OrthoStitch.app
+          - platform: Windows
+            os: windows-latest
+            archive: OrthoStitch-win.zip
+            top: OrthoStitch
+          - platform: Linux
+            # the oldest Ubuntu GitHub still offers: the app needs the glibc of the
+            # machine it was built on or newer (2.35 = Ubuntu 22.04, Debian 12)
+            os: ubuntu-22.04
+            archive: OrthoStitch-linux.tar.gz
+            top: OrthoStitch
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Qt's system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $QT_LINUX_LIBS
+
+      - name: Build (macOS, Linux)
+        if: runner.os != 'Windows'
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          BUILD_VENV: ${{ runner.temp }}/build-venv
+        run: bash build_app.sh
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          BUILD_VENV: ${{ runner.temp }}\build-venv
+        run: call build_app.bat
+
+      - name: Packages in the build environment
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            py="$(cygpath -u "$RUNNER_TEMP")/build-venv/Scripts/python.exe"
+          else
+            py="$RUNNER_TEMP/build-venv/bin/python"
+          fi
+          "$py" -m pip freeze
+
+      - name: Check the bundle's code signature
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict --verbose=2 dist/OrthoStitch.app
+
+      - name: Required macOS
+        if: runner.os == 'macOS'
+        run: |
+          # for the log only: the newest minimum macOS of any bundled binary
+          need=$({ find dist/OrthoStitch.app -type f \( -name '*.so' -o -name '*.dylib' -o -perm +111 \) \
+                     -exec otool -l {} + 2>/dev/null || true; } \
+                 | awk '/minos/ {print $2}' | sort -u -V | tail -n 1 || true)
+          echo "The macOS build needs macOS ${need:-(unknown)} or newer"
+
+      - name: Required glibc
+        if: runner.os == 'Linux'
+        run: |
+          # for the log only: the newest glibc symbol version any bundled binary uses
+          need=$({ find dist/OrthoStitch -type f \( -name '*.so*' -o -perm -u+x \) \
+                     -exec objdump -T {} + 2>/dev/null || true; } \
+                 | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -n 1 || true)
+          echo "The Linux build needs ${need:-an unknown glibc version} or newer"
+
+      # ORTHOSTITCH_SMOKE_TEST=1: the app opens its main window, imports the modules it
+      # loads only on demand (photometric correction, evaluation, landmark tool) and
+      # exits with 0 (see gui.main)
+      - name: Smoke test (macOS, Linux)
+        if: runner.os != 'Windows'
+        timeout-minutes: 5
+        env:
+          ORTHOSTITCH_SMOKE_TEST: '1'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            dist/OrthoStitch.app/Contents/MacOS/OrthoStitch
+          else
+            QT_QPA_PLATFORM=offscreen dist/OrthoStitch/OrthoStitch    # no display here
+          fi
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          ORTHOSTITCH_SMOKE_TEST: '1'
+        run: |
+          $p = Start-Process -FilePath dist\OrthoStitch\OrthoStitch.exe -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "OrthoStitch exited with code $($p.ExitCode)" }
+
+      - name: Package ${{ matrix.archive }}
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          TOP: ${{ matrix.top }}
+        run: |
+          case "$RUNNER_OS" in
+            # ditto keeps the bundle's symlinks and permissions, so its signature holds
+            macOS)   ditto -c -k --norsrc --keepParent dist/OrthoStitch.app "$ARCHIVE" ;;
+            Windows) python -c "import shutil; shutil.make_archive('${ARCHIVE%.zip}', 'zip', 'dist', 'OrthoStitch')" ;;
+            Linux)   tar -czf "$ARCHIVE" -C dist OrthoStitch ;;
+          esac
+          python - "$ARCHIVE" "$TOP" <<'EOF'
+          import hashlib, os, sys, tarfile, zipfile
+          archive, top = sys.argv[1:]
+          if archive.endswith(".zip"):
+              names = zipfile.ZipFile(archive).namelist()
+          else:
+              names = tarfile.open(archive).getnames()
+          roots = {n.split("/")[0] for n in names}
+          assert roots == {top}, f"{archive} holds {sorted(roots)}, expected only {top}/"
+          with open(archive, "rb") as f:
+              digest = hashlib.sha256(f.read()).hexdigest()
+          print(f"{archive}: {os.path.getsize(archive) / 2**20:.0f} MiB, "
+                f"{len(names)} entries under {top}/, sha256 {digest}")
+          EOF
+
+      # uploaded as is (not zipped again): a dry run's artifacts are the release files
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: ${{ github.ref_type == 'tag' && 'Publish the release' || 'Release (dry run)' }}
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write                     # create the release, upload its files
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: OrthoStitch-*
+          merge-multiple: true
+          skip-decompress: true             # keep the .zip files as they are
+          path: release
+
+      - name: Check the archives
+        working-directory: release
+        run: |
+          ls -l
+          expected="OrthoStitch-linux.tar.gz OrthoStitch-mac.zip OrthoStitch-win.zip"
+          found=$(ls | sort | xargs)
+          if [ "$found" != "$expected" ]; then
+            echo "::error::expected $expected, found $found"
+            exit 1
+          fi
+          sha256sum $expected | tee "$RUNNER_TEMP/SHA256SUMS"
+
+      - name: Write the release notes
+        run: |
+          {
+            echo "Pre-built OrthoStitch $GITHUB_REF_NAME: no Python needed. Download the file for your system and unpack it."
+            echo
+            echo "| System | File | Run |"
+            echo "|---|---|---|"
+            echo '| macOS (Apple Silicon) | `OrthoStitch-mac.zip` | `OrthoStitch.app` |'
+            echo '| Windows (64-bit) | `OrthoStitch-win.zip` | `OrthoStitch\OrthoStitch.exe` |'
+            echo '| Linux (x86-64) | `OrthoStitch-linux.tar.gz` | `./OrthoStitch/OrthoStitch` |'
+            echo
+            echo "The apps are not signed by a registered developer, so macOS and Windows warn on first launch; see [Installation](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#option-b--pre-built-executable-no-python-needed) for how to open them and for each system's requirements."
+            echo
+            echo "SHA-256 checksums:"
+            echo '```'
+            cat "$RUNNER_TEMP/SHA256SUMS"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the GitHub release
+        if: github.ref_type == 'tag'
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            OrthoStitch-mac.zip OrthoStitch-win.zip OrthoStitch-linux.tar.gz \
+            --verify-tag --title "OrthoStitch $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+
+      - name: Dry run, no release
+        if: github.ref_type != 'tag'
+        run: |
+          echo "Dry run on $GITHUB_REF_NAME: no release created. The three archives are this run's artifacts." \
+            | tee -a "$GITHUB_STEP_SUMMARY"
