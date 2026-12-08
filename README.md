@@ -71,18 +71,30 @@ Dependencies:
 
 ### Option B — pre-built executable (no Python needed)
 
-Download the latest release for your platform from the
-[Releases page](../../releases) and unzip:
+Download the file for your system from the latest release on the
+[Releases page](../../releases/latest) and unpack it:
 
-| Platform | File | How to run |
-|---|---|---|
-| macOS | `OrthoStitch-mac.zip` → `OrthoStitch.app` | Double-click, or `open OrthoStitch.app` |
-| Windows | `OrthoStitch-win.zip` → `OrthoStitch/` | `OrthoStitch\OrthoStitch.exe` |
-| Linux | `OrthoStitch-linux.tar.gz` → `OrthoStitch/` | `./OrthoStitch/OrthoStitch` |
+| Platform | File | How to run | Needs |
+|---|---|---|---|
+| macOS | `OrthoStitch-mac.zip` → `OrthoStitch.app` | Double-click, or `open OrthoStitch.app` | Apple Silicon Mac, macOS 15 or later |
+| Windows | `OrthoStitch-win.zip` → `OrthoStitch/` | `OrthoStitch\OrthoStitch.exe` | 64-bit Windows 10 or later |
+| Linux | `OrthoStitch-linux.tar.gz` → `OrthoStitch/` | `./OrthoStitch/OrthoStitch` | x86-64 with glibc 2.35 or later (Ubuntu 22.04+, Debian 12+) |
 
-> **macOS Gatekeeper note**: The app is unsigned. On first launch, right-click →
-> **Open** → **Open** to bypass the "unidentified developer" warning.
-> Subsequent launches work normally.
+On an Intel Mac, or another system not listed, run from source (Option A).
+
+> **macOS**: the app is not signed by a registered Apple developer, so the first
+> launch is blocked ("Apple could not verify…"). Click **Done**, then open
+> **System Settings → Privacy & Security** and click **Open Anyway** next to the
+> message about OrthoStitch. (Since macOS 15, Control-click → **Open** no longer
+> offers this.) Or, in Terminal: `xattr -dr com.apple.quarantine OrthoStitch.app`.
+> Later launches work normally.
+>
+> **Windows**: SmartScreen may say "Windows protected your PC": click **More info →
+> Run anyway**.
+>
+> **Linux**: if the app reports that the Qt platform plugin "xcb" could not be
+> loaded, install Qt's X11 libraries, e.g. on Ubuntu/Debian
+> `sudo apt install libxcb-cursor0 libxkbcommon-x11-0`.
 
 ---
 
@@ -90,9 +102,9 @@ Download the latest release for your platform from the
 
 ### GUI
 
+From the repository root:
+
 ```bash
-python hsi_stitcher/src/gui.py
-# or, from inside the hsi_stitcher/ directory:
 python src/gui.py
 ```
 
@@ -132,7 +144,7 @@ Click **Open output folder** to reveal all output files in Finder / Explorer.
 ### CLI
 
 ```bash
-python hsi_stitcher/src/stitcher.py \
+python src/stitcher.py \
     --tiles /path/to/tiles_folder \
     --ortho /path/to/ortho.tif \
     --out   /path/to/output \
@@ -188,11 +200,11 @@ tried on request:
 
 ```bash
 # stitch and correct in one go (off by default)
-python hsi_stitcher/src/stitcher.py --tiles … --ortho … --out … --name MyArtwork --photometric
+python src/stitcher.py --tiles … --ortho … --out … --name MyArtwork --photometric
 
 # or correct an existing run folder (add --no-blend for the gains-only correction,
 # --scan-lines to also try the scan-line term)
-python hsi_stitcher/src/photometric.py --run /path/to/output
+python src/photometric.py --run /path/to/output
 ```
 
 In the GUI, tick **Photometric correction** before stitching; after the run the
@@ -375,51 +387,50 @@ Output goes to `dist/OrthoStitch/` (folder) and `dist/OrthoStitch.app` (macOS bu
 
 The scripts build from their **own clean virtual environment**, which contains only `requirements.txt` and PyInstaller. Anything else installed in your Python (e.g. torch) therefore can't leak into the app and inflate it. The environment lives outside the project folder: `~/.cache/orthostitch/build-venv` (macOS/Linux) or `%LOCALAPPDATA%\orthostitch\build-venv` (Windows). Set `BUILD_VENV` to put it elsewhere and `PYTHON` to choose the interpreter. The first build downloads the dependencies; later builds reuse them.
 
-### GitHub Actions automated builds
+On macOS, two things decide where a self-built app runs:
 
-Add `.github/workflows/build.yml` to build for all three platforms on each tag:
+- **iCloud.** In an iCloud-synced folder (Desktop or Documents with iCloud Drive),
+  PyInstaller cannot seal the bundle's code signature: iCloud tags the bundle with
+  Finder information that `codesign` refuses, and `build_app.sh` warns about it. The
+  app runs on your Mac, but copies of it may not open on others; to share a build,
+  make it in a folder outside iCloud.
+- **The Python you build with.** The bundle carries that Python's own libraries, so it
+  needs at least the macOS they were built for. A pyenv or Homebrew Python links
+  Homebrew libraries made for the macOS you are running, which the app then needs too;
+  a python.org installer Python avoids this. The bundled OpenCV 5.1 needs macOS 15 in
+  any case.
 
-```yaml
-name: Build executables
+### Release builds (GitHub Actions)
 
-on:
-  push:
-    tags: ['v*']
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds the three
+downloads of [Option B](#option-b--pre-built-executable-no-python-needed) on GitHub's
+runners with the same scripts: macOS on Apple Silicon, Windows, and Linux on Ubuntu
+22.04 (the oldest glibc GitHub offers, so the widest range of distributions). Every run
+also runs the test suite, and starts each packaged app once in smoke-test mode (below).
+The log shows the newest macOS and glibc any bundled binary needs ("Required macOS",
+"Required glibc").
 
-jobs:
-  build:
-    strategy:
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+- **Dry run**: *Actions → Release → Run workflow* (offered once the workflow is on the
+  default branch). The three archives become the run's artifacts, kept for 14 days; no
+  release is created.
+- **Release**: push a tag `v<version>` matching `CFBundleShortVersionString` in
+  `orthostitch.spec`. When the tests, builds and smoke tests pass, a GitHub Release for
+  the tag is published with the three archives and their SHA-256 checksums.
 
-    steps:
-      - uses: actions/checkout@v4
+```bash
+# after setting CFBundleShortVersionString and CFBundleVersion in orthostitch.spec
+git tag -a v1.0.0 -m "OrthoStitch 1.0.0"
+git push origin v1.0.0
+```
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+**Smoke test.** Started with `ORTHOSTITCH_SMOKE_TEST=1`, the app opens its main window,
+imports the modules it otherwise loads only when a feature is used (photometric
+correction, evaluation, landmark tool) and quits with exit code 0: the packaged app
+starts and is complete. To check a build of your own:
 
-      - name: Install dependencies
-        run: |
-          pip install -r hsi_stitcher/requirements.txt
-          pip install pyinstaller
-
-      - name: Build (macOS / Linux)
-        if: runner.os != 'Windows'
-        run: bash hsi_stitcher/build_app.sh
-        working-directory: hsi_stitcher
-
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        run: .\build_app.bat
-        working-directory: hsi_stitcher
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: OrthoStitch-${{ matrix.os }}
-          path: hsi_stitcher/dist/
+```bash
+ORTHOSTITCH_SMOKE_TEST=1 dist/OrthoStitch.app/Contents/MacOS/OrthoStitch; echo $?   # macOS
+ORTHOSTITCH_SMOKE_TEST=1 ./dist/OrthoStitch/OrthoStitch; echo $?                       # Linux
 ```
 
 ### macOS code signing (optional)
@@ -442,9 +453,11 @@ xcrun notarytool submit dist/OrthoStitch.zip \
 
 ## Running the test suite
 
+From the repository root:
+
 ```bash
 pip install pytest
-python -m pytest hsi_stitcher/tests/ -v
+python -m pytest tests/ -v
 ```
 
 Tests are synthetic (no real imaging data required): four overlapping PNG crops of a
@@ -465,7 +478,9 @@ tests/test_integration.py  end-to-end: stitch → lossless check → placement.j
 ## Project structure
 
 ```
-hsi_stitcher/
+orthostitch/
+├── .github/workflows/
+│   └── release.yml         Release builds for macOS, Windows and Linux
 ├── src/                    Application source (all Python modules live here)
 │   ├── gui.py              PyQt6 desktop application (entry point for GUI)
 │   ├── stitcher.py         Core pipeline: feature detection, matching, bundle
