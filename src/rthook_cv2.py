@@ -20,6 +20,15 @@ import glob
 import importlib.util
 
 
+def native_candidates(base):
+    """Paths of OpenCV's native module in the bundle at `base`: cv2.abi3.so or
+    cv2.cpython-*.so on macOS and Linux, cv2.pyd on Windows."""
+    names = ('cv2.abi3.so', 'cv2.cpython*.so', 'cv2*.pyd')
+    return [p for folder in (os.path.join(base, 'cv2'), base)
+            for name in names
+            for p in sorted(glob.glob(os.path.join(folder, name)))]
+
+
 class _CV2BootstrapFix:
     def find_module(self, fullname, path=None):
         # Only intercept the re-import that happens inside cv2's bootstrap()
@@ -30,12 +39,7 @@ class _CV2BootstrapFix:
     def load_module(self, fullname):
         _base = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable))
         # Search for the cv2 native extension in the bundle directory
-        _candidates = (
-            glob.glob(os.path.join(_base, 'cv2', 'cv2.abi3.so'))   +
-            glob.glob(os.path.join(_base, 'cv2', 'cv2.cpython*.so')) +
-            glob.glob(os.path.join(_base, 'cv2.abi3.so'))           +
-            glob.glob(os.path.join(_base, 'cv2.cpython*.so'))
-        )
+        _candidates = native_candidates(_base)
         if not _candidates:
             raise ImportError(
                 f'cv2 native extension not found in bundle at {_base!r}. '
