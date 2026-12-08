@@ -213,8 +213,15 @@ class _GraphicsView(QGraphicsView):
 
     def fit(self):
         if self._has:
+            # a zoomed-in view may still show scroll bars that take room (Linux,
+            # Windows): fit with them off, so a fit is the same whatever came before
+            off, needed = Qt.ScrollBarPolicy.ScrollBarAlwaysOff, Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            self.setHorizontalScrollBarPolicy(off)
+            self.setVerticalScrollBarPolicy(off)
             self.resetTransform()
             self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self.setHorizontalScrollBarPolicy(needed)
+            self.setVerticalScrollBarPolicy(needed)
 
     def actual_size(self):
         if self._has:
