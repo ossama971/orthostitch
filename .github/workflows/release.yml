@@ -36,10 +36,12 @@ env:
 
 jobs:
   test:
-    name: Test suite (${{ matrix.platform }})
+    name: Test suite (${{ matrix.platform }}, part ${{ matrix.part }} of 3)
     strategy:
       fail-fast: false
-      matrix:                             # the systems the app is built on
+      matrix:
+        platform: [macOS, Windows, Linux]   # the systems the app is built on
+        part: [1, 2, 3]                     # each part runs every third test file
         include:
           - platform: macOS
             os: macos-latest
@@ -79,9 +81,14 @@ jobs:
         run: python -m pip install -r requirements.txt pytest
 
       - name: Run the tests
+        shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -q -p no:cacheprovider
+          PART: ${{ matrix.part }}
+        run: |
+          files=$(ls tests/test_*.py | awk -v part="$PART" 'NR % 3 == part % 3')
+          echo "$files"
+          python -m pytest -q -p no:cacheprovider $files
 
   build:
     name: Build (${{ matrix.platform }})
