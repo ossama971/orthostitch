@@ -1,6 +1,6 @@
 # Release builds of OrthoStitch for macOS, Windows and Linux.
 #
-#   push of a tag v*     runs the test suite, builds the app on all three platforms
+#   push of a tag v*     runs the test suite and builds the app on all three platforms
 #                        with the repo's own build_app.sh / build_app.bat, smoke-tests
 #                        each packaged app, and publishes a GitHub Release for the tag
 #                        with OrthoStitch-mac.zip, OrthoStitch-win.zip and
@@ -36,14 +36,25 @@ env:
 
 jobs:
   test:
-    name: Test suite
-    runs-on: ubuntu-22.04
+    name: Test suite (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:                             # the systems the app is built on
+        include:
+          - platform: macOS
+            os: macos-latest
+          - platform: Windows
+            os: windows-latest
+          - platform: Linux
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
       - name: Check that the tag matches the app version
         if: github.ref_type == 'tag'
+        shell: bash
         run: |
           version=$(sed -n "s/.*'CFBundleShortVersionString': *'\([^']*\)'.*/\1/p" orthostitch.spec)
           echo "orthostitch.spec says $version, the tag is $GITHUB_REF_NAME"
@@ -59,6 +70,7 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Install Qt's system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends $QT_LINUX_LIBS

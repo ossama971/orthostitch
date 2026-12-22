@@ -413,7 +413,8 @@ On macOS, two things decide where a self-built app runs:
 downloads of [Option B](#option-b--pre-built-executable-no-python-needed) on GitHub's
 runners with the same scripts: macOS on Apple Silicon, Windows, and Linux on Ubuntu
 22.04 (the oldest glibc GitHub offers, so the widest range of distributions). Every run
-also runs the test suite, and starts each packaged app once in smoke-test mode (below).
+also runs the test suite on all three systems, and starts each packaged app once in
+smoke-test mode (below).
 The log shows the newest macOS and glibc any bundled binary needs ("Required macOS",
 "Required glibc").
 
